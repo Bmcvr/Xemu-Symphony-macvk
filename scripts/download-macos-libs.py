@@ -4,12 +4,15 @@ Downloads required libraries for xemu builds on macOS from MacPorts repositories
 """
 # Based on https://github.com/tpoechtrager/osxcross/blob/master/tools/osxcross-macports
 # which is based on https://github.com/maci0/pmmacports
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import gzip
+import glob
 import re
 import os.path
 from tarfile import TarFile
 import subprocess
+import tarfile
 
 MIRROR = 'https://packages.macports.org'
 
@@ -23,7 +26,7 @@ class LibInstaller:
 
 	def __init__(self, arch):
 		self._queue = []
-		self._installed = []
+		self._installed = [] # fetched by this run
 		if arch == 'x86_64':
 			self._darwin_target = self.DARWIN_TARGET_X64
 		elif arch == 'arm64':
@@ -32,29 +35,53 @@ class LibInstaller:
 			assert False, "Add arch"
 		self._arch = arch
 
-		self._extract_path = os.path.realpath(f'./macos-libs/{self._arch}')
+		self._extract_path = os.path.abspath(f'./macos-libs/{self._arch}')
 		if not os.path.exists(self._extract_path):
 			os.makedirs(self._extract_path)
 		self._installed_path = os.path.join(self._extract_path, 'INSTALLED')
-		self._pkgs_path = os.path.realpath(os.path.join(f'./macos-pkgs'))
+		self._pkgs_path = os.path.abspath(os.path.join(f'./macos-pkgs'))
 		if not os.path.exists(self._pkgs_path):
 			os.makedirs(self._pkgs_path)
 
-	def get_latest_pkg_filename_url(self, pkg_name):
-		pkg_base_url = f'{MIRROR}/{pkg_name}'
-		req = Request(f'{pkg_base_url}/', headers={'Accept-Encoding': 'gzip'})
-		with urlopen(req) as response:
+	def list_pkgs(self, pkg_name, timeout=None):
+		"""The mirror's builds of pkg_name for this target, as file names."""
+		req = Request(f'{MIRROR}/{pkg_name}/', headers={'Accept-Encoding': 'gzip'})
+		with urlopen(req, timeout=timeout) as response:
 			pkg_list = response.read()
 			if response.headers.get('Content-Encoding', '').strip().lower() in ('gzip', 'x-gzip'):
 				pkg_list = gzip.decompress(pkg_list)
 		pkg_list = pkg_list.decode('utf-8')
-		pkgs = re.findall(pkg_name + r'[\w\.\-\_\+]*?\.(?:any_any|darwin_any|' + self._darwin_target + r')\.(?:noarch|' + self._arch + r')\.tbz2', pkg_list)
+		return set(re.findall(pkg_name + r'[\w\.\-\_\+]*?\.(?:any_any|darwin_any|' + self._darwin_target + r')\.(?:noarch|' + self._arch + r')\.tbz2', pkg_list))
+
+	def get_latest_pkg_filename_url(self, pkg_name):
+		pkg_base_url = f'{MIRROR}/{pkg_name}'
+		pkgs = self.list_pkgs(pkg_name)
 		if len(pkgs) < 1:
 			print(f'    [*] [ERROR] Unable to find version of {pkg_name} compatible with {self._darwin_target}.{self._arch}')
 			exit(1)
 
-		pkg_filename = pkgs[-1]
+		# The mirror lists files alphabetically, so the last match is the
+		# lexicographically greatest, not the newest: SDL3-3.4.8 sorted after
+		# SDL3-3.4.18 and the 3.4.8 build was vendored for months. Rank by the
+		# numeric version, then the port revision; only when both tie does the
+		# build with the fewest +variants win, so a newer revision is never
+		# skipped for its variant set (glib2 2.88.3_2 exists only as
+		# +dbus+x11; its dbus dependency is extracted but nothing links it).
+		pkg_filename = max(pkgs, key=lambda f: self.pkg_sort_key(pkg_name, f))
 		return pkg_filename, f'{pkg_base_url}/{pkg_filename}'
+
+	@staticmethod
+	def pkg_sort_key(pkg_name, pkg_filename):
+		# name-version[_revision][+variant...].<platform>.<arch>.tbz2
+		m = re.match(re.escape(pkg_name) +
+		             r'-(?P<ver>[^_+]+?)(?:_(?P<rev>\d+))?(?P<var>(?:\+[\w.\-]+)*)'
+		             r'\.(?:any_any|darwin_any|darwin_\d+)\.', pkg_filename)
+		if not m:
+			return ((), 0, 0, pkg_filename)
+		ver = tuple(int(x) for x in re.findall(r'\d+', m.group('ver')))
+		rev = int(m.group('rev') or 0)
+		nvariants = m.group('var').count('+')
+		return (ver, rev, -nvariants, pkg_filename)
 
 	def is_pkg_installed(self, pkg_name):
 		if not os.path.exists(self._installed_path):
@@ -135,16 +162,30 @@ class LibInstaller:
 
 		print(f'    [*] Checking tarball...')
 
-		for fpath in tb.getnames():
-			extracted_path = os.path.realpath(os.path.join(self._extract_path, fpath))
-			assert extracted_path.startswith(self._extract_path), f'tarball has a global file: {fname}'
+		for member in tb.getmembers():
+			extracted_path = os.path.abspath(os.path.join(self._extract_path, member.name))
+			assert extracted_path.startswith(self._extract_path), f'tarball has a global file: {member.name}'
+			# A refresh (its line removed from INSTALLED) extracts over the
+			# old build, whose files MacPorts ships read-only: replace them.
+			if not member.isdir() and os.path.lexists(extracted_path) \
+					and not os.path.isdir(extracted_path):
+				os.unlink(extracted_path)
 
 		print(f'    [*] Extracting to {self._extract_path}')
-		tb.extractall(self._extract_path, numeric_owner=True)
+		extract_kwargs = {'numeric_owner': True}
+		if hasattr(tarfile, 'tar_filter'):
+			# Python 3.14 made the 'data' extraction filter the default; it
+			# refuses symlinks to absolute paths, and MacPorts packages carry
+			# them (dbus: ./Library/LaunchDaemons/*.plist -> /opt/local/...).
+			# 'tar' keeps the path-traversal checks (the loop above already
+			# asserts every member stays under the extract root) while
+			# allowing those links, which is what every earlier Python did.
+			extract_kwargs['filter'] = 'tar'
+		tb.extractall(self._extract_path, **extract_kwargs)
 
 		for fpath in tb.getnames():
 			# FIXME: Symlinks
-			extracted_path = os.path.realpath(os.path.join(self._extract_path, fpath))
+			extracted_path = os.path.abspath(os.path.join(self._extract_path, fpath))
 			if extracted_path.endswith('.pc'):
 				print(f'    [*] Fixing {extracted_path}')
 				with open(extracted_path, 'r') as f:
@@ -163,7 +204,7 @@ class LibInstaller:
 
 		if pkg_name == 'glib2':
 			fpath = './opt/local/include/glib-2.0/glib/gi18n.h'
-			extracted_path = os.path.realpath(os.path.join(self._extract_path, fpath))
+			extracted_path = os.path.abspath(os.path.join(self._extract_path, fpath))
 			print(f'    [*] Fixing {extracted_path}')
 			with open(extracted_path, 'r') as f:
 				lines = f.read()
@@ -173,12 +214,98 @@ class LibInstaller:
 				f.write(lines)
 
 		self.mark_pkg_installed(pkg_name, pkg_version)
+		self._installed.append(pkg_name)
+
+	def check_installed_drift(self):
+		"""Warn when the mirror has a newer build of an installed package.
+
+		install_pkg() keeps whatever INSTALLED lists, while CI starts empty and
+		takes the newest builds, so a local tree silently falls behind what
+		releases ship. This walks INSTALLED, dependencies included, and only
+		warns: refreshing under a developer would change the libraries
+		between the two arms of an A/B.
+		"""
+		if not os.path.exists(self._installed_path):
+			return
+		with open(self._installed_path) as f:
+			installed = [l.strip().split('=', 1) for l in f if '=' in l]
+		behind = []
+		for name, ver in installed:
+			if name in self._installed:
+				continue
+			try:
+				pkgs = self.list_pkgs(name, timeout=5)
+			except HTTPError as e:
+				# The mirror answered: only this port is missing or renamed
+				print(f'[*] Skipping the MacPorts version check of {name}: {e}')
+				continue
+			except Exception as e:
+				# Offline or a slow mirror: one timeout, not one per package
+				print(f'[*] Skipping the MacPorts version check: {e}')
+				return
+			if not pkgs:
+				continue
+			newest = max(pkgs, key=lambda f: self.pkg_sort_key(name, f))
+			have = self.pkg_sort_key(name, f'{name}-{ver}.{self._darwin_target}.{self._arch}.tbz2')
+			# Version and revision only: a variant set is not a newer build
+			if self.pkg_sort_key(name, newest)[:2] > have[:2]:
+				newest_ver = re.sub(r'\.(?:any_any|darwin_any|darwin_\d+)\.\w+\.tbz2$', '', newest)[len(name) + 1:]
+				behind.append(f'{name} {ver} -> {newest_ver}')
+		if behind:
+			print(f'*** Warning: macos-libs/{self._arch} is behind the MacPorts mirror CI builds from: '
+			      + ', '.join(behind)
+			      + f'; refresh with: rm macos-libs/{self._arch}/INSTALLED and rerun ./build.sh'
+			      ' (between A/B campaigns, not between the arms of one)')
+
+	def repair_pc_prefixes(self):
+		"""Rewrite stale prefix= lines in .pc files when the tree has moved."""
+		pc_dir = os.path.join(self._extract_path, 'opt', 'local', 'lib', 'pkgconfig')
+		if not os.path.isdir(pc_dir):
+			return
+		expected_prefix = f'{self._extract_path}/opt/local'
+		for pc_path in glob.glob(os.path.join(pc_dir, '*.pc')):
+			with open(pc_path, 'r') as f:
+				lines = f.readlines()
+			needs_fix = False
+			for i, l in enumerate(lines):
+				if l.startswith('prefix=') and l.strip() != f'prefix={expected_prefix}':
+					lines[i] = f'prefix={expected_prefix}\n'
+					needs_fix = True
+					break
+			if needs_fix:
+				print(f'[*] Repairing stale prefix in {os.path.basename(pc_path)}')
+				with open(pc_path, 'w') as f:
+					f.write(''.join(lines))
+
+	def repair_gi18n_include(self):
+		"""Re-point gi18n.h's absolute libintl.h include when the tree has moved.
+
+		install_pkg() bakes the extract path into this include when glib2 is
+		first unpacked, so moving the checkout leaves it pointing at the old
+		location and every C++ file that includes gi18n.h fails to compile.
+		"""
+		gi18n = os.path.join(self._extract_path, 'opt', 'local', 'include',
+		                     'glib-2.0', 'glib', 'gi18n.h')
+		if not os.path.isfile(gi18n):
+			return
+		suffix = '/opt/local/include/libintl.h'
+		with open(gi18n, 'r') as f:
+			text = f.read()
+		fixed = re.sub(r'#include <([^>]*)' + re.escape(suffix) + '>',
+		               '#include <' + self._extract_path + suffix + '>', text)
+		if fixed != text:
+			print('[*] Repairing stale libintl.h include in gi18n.h')
+			with open(gi18n, 'w') as f:
+				f.write(fixed)
 
 	def install_pkgs(self, requested):
+		self.repair_pc_prefixes()
+		self.repair_gi18n_include()
 		self._queue.extend(requested)
 		while len(self._queue) > 0:
 			pkg_name = self._queue.pop(0)
 			self.install_pkg(pkg_name)
+		self.check_installed_drift()
 
 def main():
 	import argparse

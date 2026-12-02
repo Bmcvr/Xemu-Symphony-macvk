@@ -86,6 +86,11 @@ if host_os == 'darwin' and \
   all_languages += ['objc']
   objc = meson.get_compiler('objc')
 endif
+if host_os == 'darwin' and \
+   add_languages('objcpp', required: true, native: false)
+  all_languages += ['objcpp']
+  objcpp = meson.get_compiler('objcpp')
+endif
 
 have_rust = add_languages('rust', native: false,
     required: get_option('rust').disable_auto_if(not have_system))
@@ -809,6 +814,10 @@ endif
 if 'objc' in all_languages
   # Note sanitizer flags are not applied to Objective-C sources!
   add_project_arguments(objc.get_supported_arguments(warn_flags), native: false, language: 'objc')
+endif
+if 'objcpp' in all_languages
+  add_project_arguments(qemu_cxxflags, native: false, language: 'objcpp')
+  add_project_arguments(objcpp.get_supported_arguments(warn_flags), native: false, language: 'objcpp')
 endif
 if host_os == 'linux'
   add_project_arguments('-isystem', meson.current_source_dir() / 'linux-headers',
@@ -2391,6 +2400,29 @@ if host_os == 'windows'
   vulkan = declare_dependency(compile_args: ['-DVK_USE_PLATFORM_WIN32_KHR'])
 elif host_os == 'linux'
   vulkan = dependency('vulkan')
+elif host_os == 'darwin'
+  macos_lib_arch = host_machine.cpu() == 'aarch64' ? 'arm64' : host_machine.cpu()
+  macos_vendored_prefix = meson.project_source_root() / 'macos-libs' / macos_lib_arch / 'opt/local'
+  moltenvk_compile_args = [
+    '-I' + (macos_vendored_prefix / 'include'),
+    '-I/opt/homebrew/include',
+    '-I/usr/local/include',
+    '-DVK_USE_PLATFORM_METAL_EXT',
+  ]
+  vulkan = not_found
+  foreach moltenvk_libdir : [macos_vendored_prefix / 'lib', '/usr/local/lib', '/opt/homebrew/lib']
+    if not vulkan.found()
+      moltenvk = cc.find_library('MoltenVK', dirs: [moltenvk_libdir], required: false)
+      if moltenvk.found()
+        vulkan = declare_dependency(
+          dependencies: [moltenvk],
+          compile_args: moltenvk_compile_args)
+      endif
+    endif
+  endforeach
+  if not vulkan.found()
+    vulkan = dependency('vulkan', required: false)
+  endif
 endif
 
 if vulkan.found()
@@ -2442,7 +2474,8 @@ imgui_proj = subproject('imgui', required: true,
                            'dx10=disabled',
                            'dx11=disabled',
                            'dx12=disabled',
-                           'metal=disabled',
+                           host_os == 'darwin' ? 'metal=enabled'
+                                               : 'metal=disabled',
                            'opengl=enabled',
                            'sdl2_renderer=disabled',
                            'sdl3_renderer=disabled',

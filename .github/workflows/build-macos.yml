@@ -1,0 +1,341 @@
+name: Build for macOS
+
+on:
+  workflow_call:
+    inputs:
+      pkg_version:
+        description: Build version
+        required: true
+        type: string
+      full:
+        description: Also build the debug legs (tags, dispatched full runs)
+        required: false
+        type: boolean
+        default: false
+      smoke:
+        # release.yml sets it, so a release's smoke overlaps the Windows
+        # and Linux jobs; ci.yml runs smoke-macos.yml beside Roswell.
+        description: Run the launch smoke right after the Universal bundle
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build for macOS (${{ matrix.arch }}, ${{ matrix.configuration }})
+    # The macOS 26 SDK: frame interpolation (MTLFXFrameInterpolator) is
+    # compiled out under older SDKs (metalfx_upscale.m), which every
+    # release through v0.15.2 was, on macos-15's SDK 15.5.
+    runs-on: macos-26
+    # A cold PGO arm64 release build peaks near 11 min.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        configuration: ${{ fromJSON(inputs.full && '["debug","release"]' || '["release"]') }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      CCACHE_DIR: ${{ github.workspace }}/xemu-ccache
+      CCACHE_MAXSIZE: 512M
+      LTO_CACHE_DIR: ${{ github.workspace }}/xemu-lto-cache
+    steps:
+    - name: Download source package
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+      with:
+        name: src
+    - name: Extract source package
+      run: tar -xf xemu-${{ inputs.pkg_version }}.tar.zst --strip-components=2
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+    - name: Install dependencies
+      run: |
+        brew install \
+          ccache \
+          coreutils \
+          dylibbundler
+        pip install pyyaml requests
+    - name: Initialize compiler, library cache
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      with:
+        path: |
+          macos-pkgs
+          ${{ env.CCACHE_DIR }}
+          ${{ env.LTO_CACHE_DIR }}
+        key: cache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.configuration }}-${{ github.sha }}
+        restore-keys: cache-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.configuration }}-
+    - name: Setup ccache
+      run: |
+        echo "PATH=/opt/homebrew/opt/ccache/libexec:$PATH" >> "$GITHUB_ENV"
+        mkdir -p ${CCACHE_DIR}
+        ccache -z
+    - name: Setup build options
+      run: |
+        if [[ "${{ matrix.configuration }}" == "debug" ]]; then
+          opts=(
+            --debug
+          )
+        else
+          opts=(
+            -Db_lto=true
+            -Db_lto_mode=thin
+            -Db_thinlto_cache=true
+            -Db_thinlto_cache_dir="$LTO_CACHE_DIR"
+            -Dx86_version=3
+          )
+          mkdir -p ${LTO_CACHE_DIR}
+        fi
+        echo "XEMU_BUILD_OPTIONS=${opts[*]}" >> "$GITHUB_ENV"
+        # Distribution ISA floor. build.sh's -mcpu auto-detect follows
+        # the build host, so a GitHub runner-silicon refresh would
+        # silently raise the baseline above the apple-m1 floor the
+        # README advertises — SIGILL on launch for M1 users, with no CI
+        # signal. Pin it here; build.sh ignores it on the x86_64 leg.
+        # (apple-m1 vs apple-m2 codegen was measured nil on this tree,
+        # so this costs nothing today; it is a guard, not a tuning.)
+        echo "XEMU_ARM_CPU=apple-m1" >> "$GITHUB_ENV"
+        echo "ISA floor: XEMU_ARM_CPU=apple-m1"
+        # Single home for the expected MoltenVK version: build.sh's own
+        # vendoring default. The packaged bundle's provenance line is
+        # asserted against it after the build, so a system/Homebrew
+        # dylib shadowing the vendored release fails the job instead of
+        # shipping a driver nothing was validated against.
+        mvk_expected=$(awk -F'XEMU_MOLTENVK_VERSION:-' \
+          '/XEMU_MOLTENVK_VERSION:-/ { split($2, a, "}"); print a[1]; exit }' \
+          build.sh)
+        if [[ -z "$mvk_expected" ]]; then
+          echo "::error::could not derive the XEMU_MOLTENVK_VERSION default from build.sh"
+          exit 1
+        fi
+        echo "MVK_EXPECTED=${mvk_expected}" >> "$GITHUB_ENV"
+        echo "MoltenVK expected version: ${mvk_expected}"
+        # KosmicKrisp (arm64 bundles only): the version string the pinned
+        # Mesa tag and commit build report.
+        kk_tag=$(awk -F= '$1 == "kk_mesa_tag" { print $2 }' build.sh)
+        kk_sha=$(awk -F= '$1 == "kk_mesa_sha" { print $2 }' build.sh)
+        if [[ -z "$kk_tag" || ${#kk_sha} -ne 40 ]]; then
+          echo "::error::could not read kk_mesa_tag and kk_mesa_sha from build.sh"
+          exit 1
+        fi
+        kk_expected="Mesa ${kk_tag#mesa-} (git-${kk_sha:0:10})"
+        echo "KK_EXPECTED=${kk_expected}" >> "$GITHUB_ENV"
+        echo "KosmicKrisp expected version: ${kk_expected}"
+        # arm64 release builds use the committed PGO profile
+        # (pgo/default.profdata, trained on the Azurik savestate corpus;
+        # measured +9.4% fps on the heavy scene). Profiles are
+        # arch-specific IR-hash matches, so x86_64 stays plain; a stale
+        # profile degrades gracefully to partial coverage. build.sh
+        # hard-fails if XEMU_PGO=use is set and the profile is missing.
+        if [[ "${{ matrix.configuration }}" == "release" && "${{ matrix.arch }}" == "arm64" ]]; then
+          echo "XEMU_PGO=use" >> "$GITHUB_ENV"
+        fi
+    - name: Compile
+      # Teed to a file so the packaging-time MoltenVK provenance line
+      # (printed by package_macos, after make's own build.log tee ends)
+      # survives for the assertion below. `set -o pipefail` is
+      # mandatory here: without it the tee's exit status would mask a
+      # failed build.
+      run: |
+        set -o pipefail
+        ./build.sh -a ${{ matrix.arch }} ${XEMU_BUILD_OPTIONS} 2>&1 | tee compile.log
+    - name: Assert bundled MoltenVK version
+      # build.sh's tier walk (vendored -> /usr/local -> Homebrew) means
+      # a stray system install can shadow the vendored release, and
+      # driver drift between the tested binary and the released binary
+      # is exactly the channel the pink-tile class escaped through.
+      # awk reads the whole log — no early-exit reader to trip pipefail.
+      run: |
+        got=$(awk '/^Bundling MoltenVK from /{ if (match($0, /\(version [^,]+,/)) v = substr($0, RSTART + 9, RLENGTH - 10) } END { print v }' compile.log)
+        echo "bundled MoltenVK: '${got}' (expected '${MVK_EXPECTED}')"
+        if [[ -z "$got" ]]; then
+          echo "::error::no 'Bundling MoltenVK' provenance line in the build log"
+          exit 1
+        fi
+        if [[ "$got" != "$MVK_EXPECTED" ]]; then
+          echo "::error::bundled MoltenVK ${got} does not match the expected ${MVK_EXPECTED}"
+          exit 1
+        fi
+    - name: Assert bundled KosmicKrisp
+      # arm64: the pinned asset's driver, in Libraries/arm64, @rpath,
+      # system libraries only, minos 26.0, signed. x86_64: none anywhere
+      # in the bundle.
+      run: |
+        lines=$(grep -c '^Bundling KosmicKrisp from ' compile.log || true)
+        found=$(find dist/xemu.app -name 'libvulkan_kosmickrisp*')
+        if [[ "${{ matrix.arch }}" != arm64 ]]; then
+          if [[ "$lines" != 0 || -n "$found" ]]; then
+            echo "::error::an ${{ matrix.arch }} bundle carries KosmicKrisp: ${found}"
+            exit 1
+          fi
+          exit 0
+        fi
+        line=$(grep '^Bundling KosmicKrisp from ' compile.log || true)
+        echo "${line}"
+        if [[ "$lines" != 1 || "$line" != *"/macos-libs/arm64/kosmickrisp-"*"-arm64.tar.xz (${KK_EXPECTED})" ]]; then
+          echo "::error::expected one 'Bundling KosmicKrisp from <pinned asset> (${KK_EXPECTED})' line"
+          exit 1
+        fi
+        kk=dist/xemu.app/Contents/Libraries/arm64/libvulkan_kosmickrisp.dylib
+        if [[ "$found" != "$kk" ]]; then
+          echo "::error::KosmicKrisp must be exactly ${kk}, found: ${found}"
+          exit 1
+        fi
+        strings "$kk" | awk -v w="${KK_EXPECTED}" '$0 == w { f = 1 } END { exit !f }' || {
+          echo "::error::${kk} does not report ${KK_EXPECTED}"
+          exit 1
+        }
+        [[ "$(otool -D "$kk" | tail -n 1)" == "@rpath/libvulkan_kosmickrisp.dylib" ]] || {
+          echo "::error::${kk} install name is not @rpath/libvulkan_kosmickrisp.dylib"
+          exit 1
+        }
+        [[ "$(lipo -archs "$kk")" == arm64 ]] || {
+          echo "::error::${kk} is not arm64-only"
+          exit 1
+        }
+        bad=$(otool -L "$kk" | awk 'NR > 2 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print $1 }')
+        [[ -z "$bad" ]] || {
+          echo "::error::${kk} links non-system libraries: ${bad}"
+          exit 1
+        }
+        minos=$(otool -l "$kk" | awk '/LC_BUILD_VERSION/ { f = 1 } f && $1 == "minos" { print $2; exit }')
+        [[ "$minos" == 26.0 ]] || {
+          echo "::error::${kk} has minos ${minos}, expected 26.0"
+          exit 1
+        }
+        codesign --verify --strict "$kk"
+        codesign --verify --deep --strict dist/xemu.app
+    - name: Assert the macOS 26 SDK
+      # A runner-image rotation must not silently ship an older SDK.
+      run: |
+        bin=dist/xemu.app/Contents/MacOS/xemu
+        sdk=$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f&&/ sdk /{print $2; exit}')
+        echo "SDK ${sdk}"
+        if [[ "${sdk%%.*}" -lt 26 ]]; then
+          echo "::error::built against SDK ${sdk}; frame interpolation needs the macOS 26 SDK"
+          exit 1
+        fi
+        nm -m "$bin" | grep -qF 'weak external _OBJC_CLASS_$_MTLFXFrameInterpolatorDescriptor' || {
+          echo "::error::MTLFXFrameInterpolatorDescriptor is not weak-linked"
+          exit 1
+        }
+    - name: Run xbox test suite
+      # arm64 legs only: macos-26 runners are arm64-native, so only the
+      # arm64 build's test binaries execute natively (the x86_64 leg is a
+      # cross-build), and the DSP JIT differential arms are aarch64-only
+      # anyway (DSP56K_JIT_SUPPORTED). Covers: the restored DSP unit test,
+      # the swizzle round-trip, the interpreter golden corpus, and the
+      # three inline-JIT differential arms (goldens-through-JIT with an
+      # engagement assert, in-engine per-block bit-exact DIFF, and the
+      # cross-process final-state byte compare). Runs in seconds; no game
+      # content. `ninja test-xbox` builds exactly the xbox test
+      # executables; --no-rebuild stops meson from building the rest of
+      # the QEMU test universe.
+      if: matrix.arch == 'arm64'
+      run: |
+        cd build
+        ninja test-xbox
+        ./pyvenv/bin/meson test --suite xbox --print-errorlogs --no-rebuild
+    - name: Audit the threaded pusher's leaf methods
+      # Compiles hw/xbox/nv2a's non-renderer sources to IR with this
+      # tree's flags (build/compile_commands.json) and fails if a leaf
+      # kelvin handler, run under pfifo.lock, reaches what the leaf rule
+      # forbids (a lock, the BQL, a kick, a renderer call). Nothing else
+      # checks that: the goldens run the inline pusher. ~15 s, one leg.
+      if: matrix.arch == 'arm64' && matrix.configuration == 'release'
+      run: python3 -I scripts/nv2a-leaf-audit.py
+    - name: Report ccache stats
+      run: ccache -s
+    - name: Package
+      id: package
+      env:
+        VERSION: ${{ inputs.pkg_version }}${{ matrix.configuration == 'debug' && '-dbg' || '' }}
+      run: |
+        pkg_filename="xemu-${VERSION}-macos-${{ matrix.arch }}-unsigned.zip"
+        echo "pkg_filename=${pkg_filename}" >> $GITHUB_OUTPUT
+
+        pushd dist
+        zip -r ../${pkg_filename} *
+        popd
+    - name: Upload build artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+      with:
+        name: xemu-macos-${{ matrix.arch }}-${{ matrix.configuration }}
+        path: ${{ steps.package.outputs.pkg_filename }}
+        compression-level: 0
+        retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 14 }}
+
+  build_universal:
+    name: Build macOS Universal bundle (${{ matrix.configuration }})
+    runs-on: macos-26
+    needs: build
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: ${{ fromJSON(inputs.full && '["debug","release"]' || '["release"]') }}
+    steps:
+    - name: Download architecture-specific builds
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v4
+      with:
+        pattern: "xemu-macos-*-${{ matrix.configuration }}"
+        merge-multiple: true
+    - name: Build Universal bundle
+      run: |
+        mkdir dist
+        pushd dist
+        for arch in x86_64 arm64; do
+          unzip -o ../xemu-*-${arch}-unsigned.zip
+          mv xemu.app/Contents/MacOS/xemu ../xemu_${arch}
+        done
+        lipo -create -output xemu.app/Contents/MacOS/xemu ../xemu_x86_64 ../xemu_arm64
+        codesign --force --deep --preserve-metadata=entitlements,requirements,flags,runtime --sign - xemu.app/Contents/MacOS/xemu
+        popd
+    - name: Assert the Universal bundle
+      # KosmicKrisp only beside the arm64 libraries (the x86_64 slice
+      # can't load it), and every dylib and the bundle still verify after
+      # the merge and re-sign. LICENSE.txt is the arm64 leg's.
+      run: |
+        found=$(find dist/xemu.app -name 'libvulkan_kosmickrisp*')
+        if [[ "$found" != dist/xemu.app/Contents/Libraries/arm64/libvulkan_kosmickrisp.dylib ]]; then
+          echo "::error::KosmicKrisp must be only in Libraries/arm64, found: ${found}"
+          exit 1
+        fi
+        for arch in x86_64 arm64; do
+          [[ -f dist/xemu.app/Contents/Libraries/${arch}/libMoltenVK.dylib ]] || {
+            echo "::error::no ${arch} MoltenVK"
+            exit 1
+          }
+        done
+        grep -q '^-* Mesa (KosmicKrisp) -*$' dist/LICENSE.txt || {
+          echo "::error::LICENSE.txt has no Mesa (KosmicKrisp) section"
+          exit 1
+        }
+        find dist/xemu.app/Contents/Libraries -name '*.dylib' -print0 |
+          xargs -0 -n 1 codesign --verify --strict
+        codesign --verify --deep --strict dist/xemu.app
+    - name: Package
+      id: package
+      env:
+        VERSION: ${{ inputs.pkg_version }}${{ matrix.configuration == 'debug' && '-dbg' || '' }}
+      run: |
+        pkg_filename="xemu-${VERSION}-macos-universal-unsigned.zip"
+        echo "pkg_filename=${pkg_filename}" >> $GITHUB_OUTPUT
+        pushd dist
+        zip -r ../${pkg_filename} *
+        popd
+    - name: Upload build artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v4
+      with:
+        name: xemu-macos-universal-${{ matrix.configuration }}
+        path: ${{ steps.package.outputs.pkg_filename }}
+        compression-level: 0
+        retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 14 }}
+
+  smoke:
+    name: Launch
+    needs: build_universal
+    if: ${{ inputs.smoke }}
+    uses: ./.github/workflows/smoke-macos.yml
