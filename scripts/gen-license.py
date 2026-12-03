@@ -334,6 +334,15 @@ LIBS = [
         version="R575",
         ships_static={windows},
     ),
+    Lib(
+        "AMD FidelityFX Super Resolution 1 (FSR 1)",
+        "https://github.com/GPUOpen-Effects/FidelityFX-FSR",
+        mit,
+        license_path="licenses/FidelityFX-FSR.license.txt",
+        ships_static={macos},
+        platform={macos},
+        version="1.0",
+    ),
     #
     # Data files included with xemu
     #
@@ -368,6 +377,15 @@ LIBS = [
         pkg_mac="sdl3",
         pkg_ubuntu="libsdl3-dev",
         version="3.4.8",
+    ),
+    Lib(
+        "MoltenVK",
+        "https://github.com/KhronosGroup/MoltenVK",
+        apache2,
+        license_path="licenses/MoltenVK.license.txt",
+        ships_dynamic={macos},
+        platform={macos},
+        pkg_mac="MoltenVK",
     ),
     Lib(
         "glib-2.0",

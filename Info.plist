@@ -9,7 +9,7 @@
   <key>CFBundleIconFile</key>
   <string>xemu.icns</string>
   <key>CFBundleIdentifier</key>
-  <string>xemu.app.0</string>
+  <string>app.xemu.xemu</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -25,14 +25,38 @@
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.games</string>
   <key>LSMinimumSystemVersion</key>
-  <string>10.6</string>
+  <string>14.0</string>
+  <key>SDL_FILESYSTEM_BASE_DIR_TYPE</key>
+  <string>parent</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Microphone used for peripheral emulation, e.g. Xbox Live Communicator.</string>
-  <key>SDL_FILESYSTEM_BASE_DIR_TYPE</key>
-  <string>parent</string>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS</key>
+    <string>1</string>
+    <!-- Immediate prefill encoding (2) corrupted textures (giant
+         magenta blocks, ~5% of frames in streaming-heavy scenes) and
+         enabled an AGX visibility-buffer crash once command buffers
+         began spanning whole frames; it also measured SLOWER than
+         submit-time encoding (46.3 vs 48.5 fps, same scene) because
+         encoding now lands on the hot PFIFO thread. Keep it off. -->
+    <key>MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS</key>
+    <string>0</string>
+    <key>MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS</key>
+    <string>0</string>
+    <key>MVK_CONFIG_FAST_MATH_ENABLED</key>
+    <string>1</string>
+    <key>MVK_CONFIG_RESUME_LOST_DEVICE</key>
+    <string>1</string>
+    <!-- Warnings (driver default is INFO): GPU faults in MoltenVK's
+         command buffers are reported as warnings while the device resumes;
+         errors-only hid them until the device was lost. -->
+    <key>MVK_CONFIG_LOG_LEVEL</key>
+    <string>2</string>
+  </dict>
 </dict>
 </plist>
