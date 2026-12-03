@@ -31,7 +31,6 @@
 #include <time.h>
 
 #include "xemu-metal.h"
-#include "hw/xbox/nv2a/nsprof.h"
 
 static SDL_Window *g_window;
 static SDL_MetalView g_metal_view;
@@ -129,9 +128,7 @@ static void *drawable_thread_fn(void *opaque)
 
         id<CAMetalDrawable> d = nil;
         @autoreleasepool {
-            int64_t nsprof_t0 = nsprof_begin();
             d = [[g_layer nextDrawable] retain];
-            nsprof_end(NSPROF_DRAWABLE_ACQUIRE, nsprof_t0);
         }
 
         pthread_mutex_lock(&g_acq_lock);
@@ -387,9 +384,7 @@ bool xemu_metal_begin_frame(void *wait_event, uint64_t wait_value)
             update_drawable_size();
 
             uint64_t t0 = mono_ns();
-            int64_t nsprof_t0 = nsprof_begin();
             id<CAMetalDrawable> drawable = [g_layer nextDrawable];
-            nsprof_end(NSPROF_DRAWABLE_ACQUIRE, nsprof_t0);
             g_acq_last_wait_ns = mono_ns() - t0;
             if (!drawable) {
                 objc_autoreleasePoolPop(g_frame_pool);
