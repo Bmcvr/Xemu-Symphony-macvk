@@ -41,6 +41,7 @@ static int s_gp_handshake_subframes = 64;
 static EpLfeBiquadState s_lfe_biquads[4];
 static bool s_prev_5_1_active;
 static bool s_prev_lfe_lpf_enabled;
+static bool s_prev_use_dsp = true;
 
 static inline float clampf(float v, float min_val, float max_val)
 {
@@ -671,12 +672,20 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
         }
 
         /* Skip dsp_run(d->gp.dsp) in steady-state: zero GP CPU overhead */
-        hle_freeverb_set_params(&s_freeverb, g_config.audio.freeverb_roomsize,
-                                g_config.audio.freeverb_damp,
-                                g_config.audio.freeverb_wet, 1.0f);
-        hle_freeverb_process_subframe(&s_freeverb, mixbins, wet_fl, wet_fr,
+        if (s_prev_use_dsp && s_freeverb.initialized) {
+            hle_freeverb_reset(&s_freeverb);
+        }
+        const bool auto_reverb = g_config.audio.freeverb_auto;
+        if (!auto_reverb) {
+            hle_freeverb_set_params(&s_freeverb, g_config.audio.freeverb_roomsize,
+                                    g_config.audio.freeverb_damp,
+                                    g_config.audio.freeverb_wet, 1.0f);
+        }
+        hle_freeverb_process_subframe(&s_freeverb, mixbins, d->vp.hrtf_submix,
+                                      auto_reverb, wet_fl, wet_fr,
                                       wet_rl, wet_rr);
     }
+    s_prev_use_dsp = lle_dsp;
 
     bool gp_modified_bin[NUM_MIXBINS] = { false };
     bool gp_has_audio[6] = { false };

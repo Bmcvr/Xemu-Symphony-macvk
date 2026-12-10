@@ -328,6 +328,9 @@ audio:
   dolby_digital_ac3:
     type: bool
     default: false
+  freeverb_auto:
+    type: bool
+    default: true
   freeverb_roomsize:
     type: number
     default: 0.55

@@ -860,32 +860,37 @@ void MainMenuAudioView::Draw()
            "ON: LLE Global Processor (GP). OFF: Fast HLE reverb.");
 
     if (!g_config.audio.use_dsp) {
-        char room_buf[64];
-        snprintf(room_buf, sizeof(room_buf), "Simulated room dimension (%d%%)",
-                 (int)(g_config.audio.freeverb_roomsize * 100));
-        ImGui::PushID("freeverb_roomsize_slider");
-        Slider("Reverb Room Size", &g_config.audio.freeverb_roomsize, room_buf);
-        ImGui::PopID();
+        Toggle("Automatic Live Reverb", &g_config.audio.freeverb_auto,
+               "Tracks DirectSound I3DL2 room sends and adapts wet/dry balance automatically");
 
-        char damp_buf[64];
-        snprintf(damp_buf, sizeof(damp_buf), "High-frequency absorption (%d%%)",
-                 (int)(g_config.audio.freeverb_damp * 100));
-        ImGui::PushID("freeverb_damp_slider");
-        Slider("Reverb High-Frequency Damping", &g_config.audio.freeverb_damp, damp_buf);
-        ImGui::PopID();
+        if (!g_config.audio.freeverb_auto) {
+            char room_buf[64];
+            snprintf(room_buf, sizeof(room_buf), "Simulated room dimension (%d%%)",
+                     (int)(g_config.audio.freeverb_roomsize * 100));
+            ImGui::PushID("freeverb_roomsize_slider");
+            Slider("Reverb Room Size", &g_config.audio.freeverb_roomsize, room_buf);
+            ImGui::PopID();
 
-        char wet_buf[64];
-        snprintf(wet_buf, sizeof(wet_buf), "Wet reverb send level (%d%%)",
-                 (int)(g_config.audio.freeverb_wet * 100));
-        ImGui::PushID("freeverb_wet_slider");
-        Slider("Reverb Wet Level", &g_config.audio.freeverb_wet, wet_buf);
-        ImGui::PopID();
+            char damp_buf[64];
+            snprintf(damp_buf, sizeof(damp_buf), "High-frequency absorption (%d%%)",
+                     (int)(g_config.audio.freeverb_damp * 100));
+            ImGui::PushID("freeverb_damp_slider");
+            Slider("Reverb High-Frequency Damping", &g_config.audio.freeverb_damp, damp_buf);
+            ImGui::PopID();
 
-        ImGui::Spacing();
-        if (ImGui::Button("Reset Reverb to Defaults")) {
-            g_config.audio.freeverb_roomsize = 0.50f;
-            g_config.audio.freeverb_damp = 0.50f;
-            g_config.audio.freeverb_wet = 0.15f;
+            char wet_buf[64];
+            snprintf(wet_buf, sizeof(wet_buf), "Wet reverb send level (%d%%)",
+                     (int)(g_config.audio.freeverb_wet * 100));
+            ImGui::PushID("freeverb_wet_slider");
+            Slider("Reverb Wet Level", &g_config.audio.freeverb_wet, wet_buf);
+            ImGui::PopID();
+
+            ImGui::Spacing();
+            if (ImGui::Button("Reset Reverb to Defaults")) {
+                g_config.audio.freeverb_roomsize = 0.50f;
+                g_config.audio.freeverb_damp = 0.50f;
+                g_config.audio.freeverb_wet = 0.15f;
+            }
         }
     }
 
@@ -1034,7 +1039,8 @@ void MainMenuAudioView::Draw()
             ImGui::Separator();
             ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
                 " [Voice Processor (VP)] -> [%s] -> [Left Ear(0°)] (Listener) [Right Ear(0°)]",
-                g_config.audio.use_dsp ? "LLE DSP" : "HLE Freeverb");
+                g_config.audio.use_dsp ? "LLE DSP" :
+                (g_config.audio.freeverb_auto ? "HLE Freeverb (Auto)" : "HLE Freeverb (Manual)"));
             ImGui::TextColored(ImVec4(0.9f, 0.8f, 0.3f, 1.0f),
                 " Sensaura XTC Bypassed for Zero Front-Speaker Crosstalk Cancellation");
             ImGui::Dummy(ImVec2(0, 4));

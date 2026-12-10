@@ -51,9 +51,25 @@ static const int hle_freeverb_allpass_lengths_L[FREEVERB_NUM_ALLPASSES] = {
     605, 480, 371, 245
 };
 
-static inline float hle_undenormalize(float v)
+static inline float hle_fv_undenormalize(float v)
 {
     return (fabsf(v) < 1.0e-15f) ? 0.0f : v;
+}
+
+static inline float hle_fv_soft_limit_c1(float x)
+{
+    const float threshold = 0.92f;
+    const float headroom = 0.08f;
+    float ax = fabsf(x);
+    if (!isfinite(ax)) {
+        return 0.0f;
+    }
+    if (ax <= threshold) {
+        return x;
+    }
+    float over = ax - threshold;
+    float shaped = threshold + headroom * (over / (over + headroom));
+    return copysignf(shaped, x);
 }
 
 typedef struct {
@@ -92,6 +108,16 @@ typedef struct {
     float er_buf_R[FREEVERB_ER_BUF_SIZE];
     int er_pos;
 
+    /* Live automatic analysis and parameter smoothing state */
+    float i3dl2_env;
+    float dry_rms_env;
+    float wet_in_env;
+    float hf_ratio_env;
+    float smooth_room;
+    float smooth_damp;
+    float smooth_wet;
+    float prev_rev_mono;
+
     bool initialized;
 } HleFreeverbState;
 
@@ -118,6 +144,15 @@ static inline void hle_freeverb_reset(HleFreeverbState *fv)
         memset(fv->allpasses_R[i].buf, 0, sizeof(fv->allpasses_R[i].buf));
         fv->allpasses_R[i].pos = 0;
     }
+
+    fv->i3dl2_env = 0.0f;
+    fv->dry_rms_env = 0.0f;
+    fv->wet_in_env = 0.0f;
+    fv->hf_ratio_env = 0.0f;
+    fv->smooth_room = 0.54f;
+    fv->smooth_damp = 0.45f;
+    fv->smooth_wet = 0.24f;
+    fv->prev_rev_mono = 0.0f;
 }
 
 static inline void hle_freeverb_set_params(HleFreeverbState *fv, float roomsize,
@@ -165,7 +200,7 @@ static inline void hle_freeverb_init(HleFreeverbState *fv)
     }
 
     hle_freeverb_reset(fv);
-    hle_freeverb_set_params(fv, 0.50f, 0.50f, 0.25f, 1.0f);
+    hle_freeverb_set_params(fv, 0.54f, 0.45f, 0.24f, 1.0f);
     fv->initialized = true;
 }
 
@@ -173,10 +208,10 @@ static inline float hle_comb_step(HleCombFilter *c, float input, float feedback,
                                   float damp1, float damp2)
 {
     float output = c->buf[c->pos];
-    output = hle_undenormalize(output);
+    output = hle_fv_undenormalize(output);
 
-    c->filterstore = hle_undenormalize((output * damp2) + (c->filterstore * damp1));
-    c->buf[c->pos] = hle_undenormalize(input + (c->filterstore * feedback));
+    c->filterstore = hle_fv_undenormalize((output * damp2) + (c->filterstore * damp1));
+    c->buf[c->pos] = hle_fv_undenormalize(input + (c->filterstore * feedback));
 
     if (++c->pos >= c->len) {
         c->pos = 0;
@@ -188,10 +223,10 @@ static inline float hle_comb_step(HleCombFilter *c, float input, float feedback,
 static inline float hle_allpass_step(HleAllpassFilter *a, float input)
 {
     float bufout = a->buf[a->pos];
-    bufout = hle_undenormalize(bufout);
+    bufout = hle_fv_undenormalize(bufout);
 
     float output = -input + bufout;
-    a->buf[a->pos] = hle_undenormalize(input + (bufout * 0.5f));
+    a->buf[a->pos] = hle_fv_undenormalize(input + (bufout * 0.5f));
 
     if (++a->pos >= a->len) {
         a->pos = 0;
@@ -200,44 +235,157 @@ static inline float hle_allpass_step(HleAllpassFilter *a, float input)
     return output;
 }
 
-static inline void hle_freeverb_process_subframe(HleFreeverbState *fv,
-                                                 const float mixbins[32][32],
-                                                 float wet_fl[32],
-                                                 float wet_fr[32],
-                                                 float wet_rl[32],
-                                                 float wet_rr[32])
+static inline void hle_freeverb_process_subframe(
+    HleFreeverbState *fv,
+    const float mixbins[32][32],
+    const uint8_t hrtf_submix[4],
+    bool auto_mode,
+    float wet_fl[32], float wet_fr[32],
+    float wet_rl[32], float wet_rr[32])
 {
     if (!fv->initialized) {
         hle_freeverb_init(fv);
     }
 
+    /* Exclude main dry speakers (0..5), Sensaura XTLK (6..9), primary I3DL2
+     * send (10), unused sentinel (31), and active 3D HRTF submix bins.
+     */
+    uint32_t skip_mask = (1u << 10) | (1u << 31);
+    for (int b = 0; b < 10; b++) {
+        skip_mask |= (1u << b);
+    }
+    for (int k = 0; k < 4; k++) {
+        skip_mask |= (1u << (hrtf_submix[k] & 0x1Fu));
+    }
+
+    float i3dl2_abs_sum = 0.0f;
+    float dry_sq_sum = 0.0f;
+    float aux_l_arr[32] = { 0 };
+    float aux_r_arr[32] = { 0 };
+
     for (int i = 0; i < 32; i++) {
-        /* 1. Primary Xbox DirectSound I3DL2 Environmental Reverb Send (Mixbin 10) at unity gain */
-        float i3dl2 = mixbins[10][i];
+        i3dl2_abs_sum += fabsf(mixbins[10][i]);
 
-        /* 2. Secondary 3D/FX Send Mixbins (6..9 and 11..30) */
-        float fx_l = mixbins[6][i] + mixbins[8][i];
-        float fx_r = mixbins[7][i] + mixbins[9][i];
-        for (int b = 11; b < 30; b += 2) {
-            fx_l += mixbins[b][i];
-            fx_r += mixbins[b + 1][i];
-        }
-        if (fx_r == 0.0f && fx_l != 0.0f) {
-            fx_r = fx_l;
-        } else if (fx_l == 0.0f && fx_r != 0.0f) {
-            fx_l = fx_r;
+        for (int ch = 0; ch < 6; ch++) {
+            float d = mixbins[ch][i];
+            dry_sq_sum += d * d;
         }
 
-        /* 3. Subtle ambient room bleed (0.22f) from main 5.1 dry channels (0..5) */
-        float dry_bleed_l = 0.0f * (mixbins[0][i] + 0.5f * mixbins[2][i] + 0.7f * mixbins[4][i]);
-        float dry_bleed_r = 0.0f * (mixbins[1][i] + 0.5f * mixbins[2][i] + 0.7f * mixbins[5][i]);
+        float fx_l = 0.0f;
+        float fx_r = 0.0f;
+        for (int b = 11; b <= 30; b++) {
+            if (skip_mask & (1u << b)) {
+                continue;
+            }
+            if ((b & 1) == 0) {
+                fx_l += mixbins[b][i];
+            } else {
+                fx_r += mixbins[b][i];
+            }
+        }
+        aux_l_arr[i] = fx_l;
+        aux_r_arr[i] = fx_r;
+    }
 
-        float rev_in_l = i3dl2 + (0.35f * fx_l) + dry_bleed_l;
-        float rev_in_r = i3dl2 + (0.35f * fx_r) + dry_bleed_r;
+    /* I3DL2 Priority Gate: fast attack (~5 ms), slow ~1.7 s hold decay */
+    float i3dl2_lvl = i3dl2_abs_sum * (1.0f / 32.0f);
+    float i3dl2_alpha = (i3dl2_lvl > fv->i3dl2_env) ? 0.12f : 0.0004f;
+    fv->i3dl2_env = hle_fv_undenormalize(
+        fv->i3dl2_env + i3dl2_alpha * (i3dl2_lvl - fv->i3dl2_env));
+
+    float aux_gate = 1.0f - fminf(fv->i3dl2_env * 2500.0f, 1.0f);
+    float aux_scale = 0.18f * aux_gate;
+
+    float rev_l[32];
+    float rev_r[32];
+    float wet_in_sq_sum = 0.0f;
+    float wet_abs_sum = 0.0f;
+    float diff_abs_sum = 0.0f;
+
+    for (int i = 0; i < 32; i++) {
+        float al = aux_l_arr[i];
+        float ar = aux_r_arr[i];
+        if (ar == 0.0f && al != 0.0f) {
+            ar = al;
+        } else if (al == 0.0f && ar != 0.0f) {
+            al = ar;
+        }
+
+        /* Primary DirectSound I3DL2 room send + gated non-HRTF aux sends */
+        float rl = mixbins[10][i] + (aux_scale * al);
+        float rr = mixbins[10][i] + (aux_scale * ar);
+        rev_l[i] = rl;
+        rev_r[i] = rr;
+
+        wet_in_sq_sum += 0.5f * (rl * rl + rr * rr);
+        float rev_mono = 0.5f * (rl + rr);
+        wet_abs_sum += fabsf(rev_mono);
+        diff_abs_sum += fabsf(rev_mono - fv->prev_rev_mono);
+        fv->prev_rev_mono = hle_fv_undenormalize(rev_mono);
+    }
+
+    if (auto_mode) {
+        /* Stereo-normalized RMS of dry mixbins[0..5] vs. reverb send bus */
+        float dry_rms = sqrtf(dry_sq_sum * (1.0f / (32.0f * 2.0f)));
+        float wet_in_rms = sqrtf(wet_in_sq_sum * (1.0f / 32.0f));
+
+        float dry_alpha = (dry_rms > fv->dry_rms_env) ? 0.08f : 0.004f;
+        fv->dry_rms_env = hle_fv_undenormalize(
+            fv->dry_rms_env + dry_alpha * (dry_rms - fv->dry_rms_env));
+
+        float wet_alpha = (wet_in_rms > fv->wet_in_env) ? 0.08f : 0.004f;
+        fv->wet_in_env = hle_fv_undenormalize(
+            fv->wet_in_env + wet_alpha * (wet_in_rms - fv->wet_in_env));
+
+        float diff_mean = diff_abs_sum * (1.0f / 32.0f);
+        float wet_in_lvl = wet_abs_sum * (1.0f / 32.0f);
+        if (wet_in_lvl > 1.0e-5f) {
+            float hf_inst = diff_mean / (wet_in_lvl + 1.0e-4f);
+            if (hf_inst < 0.0f) {
+                hf_inst = 0.0f;
+            } else if (hf_inst > 1.2f) {
+                hf_inst = 1.2f;
+            }
+            fv->hf_ratio_env = hle_fv_undenormalize(
+                fv->hf_ratio_env + 0.05f * (hf_inst - fv->hf_ratio_env));
+        }
+
+        /* Adaptive wet-to-dry leveler: prevents wash on hot I3DL2 sends */
+        const float base_wet = 0.24f;
+        float target_wet = base_wet;
+        if (fv->dry_rms_env > 0.005f &&
+            fv->wet_in_env > 0.35f * fv->dry_rms_env) {
+            float ratio =
+                (0.35f * fv->dry_rms_env) / (fv->wet_in_env + 1.0e-5f);
+            target_wet = fmaxf(0.08f, base_wet * ratio);
+        }
+        if (fv->i3dl2_env <= 1.0e-4f) {
+            target_wet = fminf(target_wet, 0.18f);
+        }
+
+        /* Spectral damping and room shaping from brightness ratio */
+        float bright = fminf(fmaxf(fv->hf_ratio_env / 1.2f, 0.0f), 1.0f);
+        float target_damp = 0.38f + bright * (0.58f - 0.38f);
+        float target_room = 0.62f - bright * (0.62f - 0.48f);
+
+        fv->smooth_room = hle_fv_undenormalize(
+            fv->smooth_room + 0.005f * (target_room - fv->smooth_room));
+        fv->smooth_damp = hle_fv_undenormalize(
+            fv->smooth_damp + 0.005f * (target_damp - fv->smooth_damp));
+        fv->smooth_wet = hle_fv_undenormalize(
+            fv->smooth_wet + 0.005f * (target_wet - fv->smooth_wet));
+
+        hle_freeverb_set_params(fv, fv->smooth_room, fv->smooth_damp,
+                                fv->smooth_wet, 1.0f);
+    }
+
+    for (int i = 0; i < 32; i++) {
+        float rev_in_l = rev_l[i];
+        float rev_in_r = rev_r[i];
 
         /* Write to 4-tap I3DL2 Early Reflections delay line */
-        fv->er_buf_L[fv->er_pos] = rev_in_l * 0.20f;
-        fv->er_buf_R[fv->er_pos] = rev_in_r * 0.20f;
+        fv->er_buf_L[fv->er_pos] = hle_fv_undenormalize(rev_in_l * 0.20f);
+        fv->er_buf_R[fv->er_pos] = hle_fv_undenormalize(rev_in_r * 0.20f);
 
         /* 4-Tap I3DL2 Early Reflections (calibrated for 48 kHz):
          * Tap 0: 3.5 ms = 168 samples, gain 0.42f (ipsilateral)
@@ -284,13 +432,13 @@ static inline void hle_freeverb_process_subframe(HleFreeverbState *fv,
             out_r = hle_allpass_step(&fv->allpasses_R[k], out_r);
         }
 
-        /* Blend early reflections (scaled by wet) and late reverb tail */
-        wet_fl[i] = (out_l * fv->wet1) + (out_r * fv->wet2) + (er_l * fv->wet);
-        wet_fr[i] = (out_r * fv->wet1) + (out_l * fv->wet2) + (er_r * fv->wet);
+        /* Blend early reflections (scaled by wet) and late reverb tail with C1 limiting */
+        wet_fl[i] = hle_fv_soft_limit_c1((out_l * fv->wet1) + (out_r * fv->wet2) + (er_l * fv->wet));
+        wet_fr[i] = hle_fv_soft_limit_c1((out_r * fv->wet1) + (out_l * fv->wet2) + (er_r * fv->wet));
 
         /* Decorrelated rear surround reverb with rear early reflections */
-        wet_rl[i] = (out_l * fv->scaled_wet) * 0.7071f + (er_rear_l * fv->wet);
-        wet_rr[i] = (out_r * fv->scaled_wet) * 0.7071f + (er_rear_r * fv->wet);
+        wet_rl[i] = hle_fv_soft_limit_c1((out_l * fv->scaled_wet) * 0.7071f + (er_rear_l * fv->wet));
+        wet_rr[i] = hle_fv_soft_limit_c1((out_r * fv->scaled_wet) * 0.7071f + (er_rear_r * fv->wet));
     }
 }
 
