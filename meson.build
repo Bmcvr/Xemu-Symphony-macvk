@@ -183,7 +183,7 @@ endforeach
 # xemu Version
 ###########################################
 
-xemu_version_cmd = [find_program('scripts/xemu-version.sh'),
+xemu_version_cmd = [find_program('bash'), meson.current_source_dir() / 'scripts/xemu-version.sh',
                     meson.current_source_dir()]
 xemu_version = custom_target('xemu-version-macro.h',
                              output: 'xemu-version-macro.h',

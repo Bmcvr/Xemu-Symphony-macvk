@@ -31,19 +31,55 @@
 #include <math.h>
 #include <string.h>
 
-#define BINAURAL_MAX_DELAY  64
-#define BINAURAL_DELAY_MASK (BINAURAL_MAX_DELAY - 1)
+#define BINAURAL_MAX_DELAY    64
+#define BINAURAL_DELAY_MASK   (BINAURAL_MAX_DELAY - 1)
 
-/* Biquad rear pinna notch filter coefficients (48 kHz, f0 = 6500 Hz, Q = 2.0, -6 dB) */
-#define BINAURAL_PINNA_B0   0.89535072f
-#define BINAURAL_PINNA_B1  -1.04203206f
-#define BINAURAL_PINNA_B2   0.68505224f
-#define BINAURAL_PINNA_A1  -1.04203206f
-#define BINAURAL_PINNA_A2   0.58040296f
+/* Woodworth ITD & head-shadow constants (calibrated for 48 kHz) */
+#define BINAURAL_ITD_FRONT    9
+#define BINAURAL_ITD_REAR     17
+#define BINAURAL_ALPHA_FRONT  0.45f
+#define BINAURAL_ALPHA_REAR   0.35f
+#define BINAURAL_G_FC         0.70710678f
+#define BINAURAL_G_LFE        0.316f
+#define BINAURAL_G_MASTER     0.70f
+
+/* Rear pinna notch biquad filter coefficients (48 kHz, 3.2 kHz peaking notch, Q = 2.0, -6.0 dB) */
+#define BINAURAL_PINNA_B0     0.93735242f
+#define BINAURAL_PINNA_B1    -1.59762039f
+#define BINAURAL_PINNA_B2     0.81146082f
+#define BINAURAL_PINNA_A1    -1.59762039f
+#define BINAURAL_PINNA_A2     0.74881324f
+
+/* Front presence high-shelf biquad filter coefficients (48 kHz, 4.8 kHz, S = 1.0, +3.0 dB) */
+#define BINAURAL_PRES_B0      1.31170738f
+#define BINAURAL_PRES_B1     -1.58269608f
+#define BINAURAL_PRES_B2      0.57957699f
+#define BINAURAL_PRES_A1     -1.07539957f
+#define BINAURAL_PRES_A2      0.38398904f
+
+/* LFE 2nd-order Butterworth LPF coefficients (48 kHz, 90 Hz, double precision) */
+#define BINAURAL_LFE_B0       3.441078149246677e-5
+#define BINAURAL_LFE_B1       6.882156298493354e-5
+#define BINAURAL_LFE_B2       3.441078149246677e-5
+#define BINAURAL_LFE_A1      -1.9833395641471204
+#define BINAURAL_LFE_A2       0.9834772072731144
 
 static inline float hle_binaural_undenormalize(float v)
 {
     return (fabsf(v) < 1.0e-15f) ? 0.0f : v;
+}
+
+static inline float hle_binaural_soft_limit_c1(float x)
+{
+    float ax = fabsf(x);
+    if (!isfinite(ax)) {
+        return 0.0f;
+    }
+    if (ax <= 0.92f) {
+        return x;
+    }
+    float over = ax - 0.92f;
+    return copysignf(0.92f + 0.08f * (over / (over + 0.08f)), x);
 }
 
 static inline int16_t hle_float_to_s16_clamp(float v)
@@ -71,6 +107,11 @@ typedef struct {
 } BinauralBiquad;
 
 typedef struct {
+    double s1;
+    double s2;
+} BinauralLfeBiquad;
+
+typedef struct {
     BinauralDelayLine delay_fl;
     BinauralDelayLine delay_fr;
     BinauralDelayLine delay_rl;
@@ -81,6 +122,10 @@ typedef struct {
     BinauralOnePole shadow_rl_r;
     BinauralOnePole shadow_rr_l;
     BinauralOnePole lfe_lpf;
+
+    BinauralBiquad presence_fl;
+    BinauralBiquad presence_fr;
+    BinauralLfeBiquad lfe_biquad;
 
     BinauralBiquad rl_pinna;
     BinauralBiquad rr_pinna;
@@ -110,7 +155,7 @@ static inline float binaural_onepole_step(BinauralOnePole *p, float in, float al
     return p->state;
 }
 
-static inline float binaural_biquad_step(BinauralBiquad *bq, float in)
+static inline float pinna_biquad_step(BinauralBiquad *bq, float in)
 {
     float out = (in * BINAURAL_PINNA_B0) + bq->s1;
     bq->s1 = (in * BINAURAL_PINNA_B1) - (BINAURAL_PINNA_A1 * out) + bq->s2;
@@ -118,6 +163,32 @@ static inline float binaural_biquad_step(BinauralBiquad *bq, float in)
     bq->s1 = hle_binaural_undenormalize(bq->s1);
     bq->s2 = hle_binaural_undenormalize(bq->s2);
     return out;
+}
+
+static inline float presence_biquad_step(BinauralBiquad *bq, float in)
+{
+    float out = (in * BINAURAL_PRES_B0) + bq->s1;
+    bq->s1 = (in * BINAURAL_PRES_B1) - (BINAURAL_PRES_A1 * out) + bq->s2;
+    bq->s2 = (in * BINAURAL_PRES_B2) - (BINAURAL_PRES_A2 * out);
+    bq->s1 = hle_binaural_undenormalize(bq->s1);
+    bq->s2 = hle_binaural_undenormalize(bq->s2);
+    return out;
+}
+
+static inline float lfe_biquad_step(BinauralLfeBiquad *bq, float in_f)
+{
+    double in = isfinite(in_f) ? (double)in_f : 0.0;
+    double out = (in * BINAURAL_LFE_B0) + bq->s1;
+    double next_s1 = (in * BINAURAL_LFE_B1) - (BINAURAL_LFE_A1 * out) + bq->s2;
+    double next_s2 = (in * BINAURAL_LFE_B2) - (BINAURAL_LFE_A2 * out);
+    bq->s1 = (fabs(next_s1) < 1.0e-15) ? 0.0 : next_s1;
+    bq->s2 = (fabs(next_s2) < 1.0e-15) ? 0.0 : next_s2;
+    if (!isfinite(out)) {
+        bq->s1 = 0.0;
+        bq->s2 = 0.0;
+        return 0.0f;
+    }
+    return (float)out;
 }
 
 static inline float ltrt_allpass_step(BinauralBiquad *ap, float in)
@@ -157,6 +228,13 @@ static inline void hle_binaural_reset(HleBinauralState *b)
     b->shadow_rr_l.state = 0.0f;
     b->lfe_lpf.state = 0.0f;
 
+    b->presence_fl.s1 = 0.0f;
+    b->presence_fl.s2 = 0.0f;
+    b->presence_fr.s1 = 0.0f;
+    b->presence_fr.s2 = 0.0f;
+    b->lfe_biquad.s1 = 0.0;
+    b->lfe_biquad.s2 = 0.0;
+
     b->rl_pinna.s1 = 0.0f;
     b->rl_pinna.s2 = 0.0f;
     b->rr_pinna.s1 = 0.0f;
@@ -191,27 +269,27 @@ static inline void hle_binaural_downmix_subframe(HleBinauralState *b,
         float rl  = in_6ch[i][4];
         float rr  = in_6ch[i][5];
 
-        /* 1. Front Center (FC, 0°): Equal Left and Right (-3 dB) */
-        float fc_out = fc * 0.7071f;
+        /* 1. Front Center (FC, 0°): Equal Left and Right (-3.01 dB) */
+        float fc_out = fc * BINAURAL_G_FC;
 
         /* 2. Front Left (FL, -30°) and Front Right (FR, +30°) */
         binaural_delay_write(&b->delay_fl, fl);
         binaural_delay_write(&b->delay_fr, fr);
 
-        /* Ipsilateral (FL -> L, FR -> R): Delay 0, gain 0.82f */
-        float fl_ipsi = fl * 0.82f;
-        float fr_ipsi = fr * 0.82f;
+        /* Ipsilateral (FL -> L, FR -> R): Presence high-shelf, gain 0.85f */
+        float fl_ipsi = presence_biquad_step(&b->presence_fl, fl) * 0.85f;
+        float fr_ipsi = presence_biquad_step(&b->presence_fr, fr) * 0.85f;
 
-        /* Contralateral (FL -> R, FR -> L): ITD delay 13 samples (~270 us), LPF fc ~2200 Hz (alpha = 0.25f), gain 0.48f */
-        float fl_del = binaural_delay_read(&b->delay_fl, 13);
-        float fr_del = binaural_delay_read(&b->delay_fr, 13);
-        float fl_contra = binaural_onepole_step(&b->shadow_fl_r, fl_del, 0.25f) * 0.48f;
-        float fr_contra = binaural_onepole_step(&b->shadow_fr_l, fr_del, 0.25f) * 0.48f;
+        /* Contralateral (FL -> R, FR -> L): ITD 9 samples (~187.5 us), head-shadow alpha 0.45f, gain 0.50f */
+        float fl_del = binaural_delay_read(&b->delay_fl, BINAURAL_ITD_FRONT);
+        float fr_del = binaural_delay_read(&b->delay_fr, BINAURAL_ITD_FRONT);
+        float fl_contra = binaural_onepole_step(&b->shadow_fl_r, fl_del, BINAURAL_ALPHA_FRONT) * 0.50f;
+        float fr_contra = binaural_onepole_step(&b->shadow_fr_l, fr_del, BINAURAL_ALPHA_FRONT) * 0.50f;
 
         /* 3. Rear Left (RL, -110°) and Rear Right (RR, +110°) */
-        /* Pre-filter through 6.5 kHz pinna notch biquad to introduce anatomical rear cues */
-        float rl_notch = binaural_biquad_step(&b->rl_pinna, rl);
-        float rr_notch = binaural_biquad_step(&b->rr_pinna, rr);
+        /* Pre-filter through 3.2 kHz pinna notch biquad for anatomical rear cues */
+        float rl_notch = pinna_biquad_step(&b->rl_pinna, rl);
+        float rr_notch = pinna_biquad_step(&b->rr_pinna, rr);
 
         binaural_delay_write(&b->delay_rl, rl_notch);
         binaural_delay_write(&b->delay_rr, rr_notch);
@@ -220,18 +298,20 @@ static inline void hle_binaural_downmix_subframe(HleBinauralState *b,
         float rl_ipsi = binaural_delay_read(&b->delay_rl, 2) * 0.72f;
         float rr_ipsi = binaural_delay_read(&b->delay_rr, 2) * 0.72f;
 
-        /* Contralateral (RL -> R, RR -> L): ITD delay 35 samples (~729 us), heavy LPF fc ~1200 Hz (alpha = 0.145f), gain 0.34f */
-        float rl_del = binaural_delay_read(&b->delay_rl, 35);
-        float rr_del = binaural_delay_read(&b->delay_rr, 35);
-        float rl_contra = binaural_onepole_step(&b->shadow_rl_r, rl_del, 0.145f) * 0.34f;
-        float rr_contra = binaural_onepole_step(&b->shadow_rr_l, rr_del, 0.145f) * 0.34f;
+        /* Contralateral (RL -> R, RR -> L): ITD 17 samples (~354 us), head-shadow alpha 0.35f, gain 0.36f */
+        float rl_del = binaural_delay_read(&b->delay_rl, BINAURAL_ITD_REAR);
+        float rr_del = binaural_delay_read(&b->delay_rr, BINAURAL_ITD_REAR);
+        float rl_contra = binaural_onepole_step(&b->shadow_rl_r, rl_del, BINAURAL_ALPHA_REAR) * 0.36f;
+        float rr_contra = binaural_onepole_step(&b->shadow_rr_l, rr_del, BINAURAL_ALPHA_REAR) * 0.36f;
 
-        /* 4. LFE (Subwoofer): 1-pole LPF at 120 Hz (alpha = 0.0155f), gain 0.45f */
-        float lfe_out = binaural_onepole_step(&b->lfe_lpf, lfe, 0.0155f) * 0.45f;
+        /* 4. LFE (Subwoofer): 2nd-order 90 Hz Butterworth LPF (double precision), gain 0.316f */
+        float lfe_out = lfe_biquad_step(&b->lfe_biquad, lfe) * BINAURAL_G_LFE;
 
-        /* 5. Master Stereo Summation */
-        float out_l = (fl_ipsi + fr_contra + fc_out + rl_ipsi + rr_contra + lfe_out) * 0.78f;
-        float out_r = (fr_ipsi + fl_contra + fc_out + rr_ipsi + rl_contra + lfe_out) * 0.78f;
+        /* 5. Master Stereo Summation + C1 Soft Limiter */
+        float out_l = hle_binaural_soft_limit_c1(
+            (fl_ipsi + fr_contra + fc_out + rl_ipsi + rr_contra + lfe_out) * BINAURAL_G_MASTER);
+        float out_r = hle_binaural_soft_limit_c1(
+            (fr_ipsi + fl_contra + fc_out + rr_ipsi + rl_contra + lfe_out) * BINAURAL_G_MASTER);
 
         out_stereo[i][0] = hle_float_to_s16_clamp(out_l);
         out_stereo[i][1] = hle_float_to_s16_clamp(out_r);

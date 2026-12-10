@@ -24,6 +24,7 @@
 #include "ep_yrom.h"
 #include "hle_freeverb.h"
 #include "hle_binaural.h"
+#include "hw/xbox/mcpx/apu/apucap_c.h"
 
 #define EP_SUBFRAME_CYCLES 12800
 #define GP_MAX_SUBFRAME_CYCLES 100000
@@ -781,6 +782,15 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
 
     if (lfe_lpf_enabled) {
         ep_lfe_filter_subframe(ch6);
+    }
+
+    static bool s_apucap_src_configured;
+    if (!s_apucap_src_configured) {
+        xemu_apucap_configure_source(48000, 6, "wave_6ch");
+        s_apucap_src_configured = true;
+    }
+    if (xemu_apucap_active()) {
+        xemu_apucap_push_source_f32(&ch6[0][0], NUM_SAMPLES_PER_FRAME);
     }
 
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;

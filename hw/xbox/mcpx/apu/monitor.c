@@ -19,6 +19,7 @@
  */
 
 #include "apu_int.h"
+#include "apucap_c.h"
 #include "hw/xbox/mcpx/aci.h"
 #include "ui/xemu-settings.h"
 
@@ -267,10 +268,14 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     d->monitor.queued_bytes_high = 3 * drain;
 
     SDL_ResumeAudioDevice(dev);
+
+    xemu_apucap_configure_device(48000, (uint32_t)want_channels,
+                                 use_6ch_output ? "wave_6ch" : "stereo");
 }
 
 void mcpx_apu_monitor_finalize(MCPXAPUState *d)
 {
+    xemu_apucap_shutdown();
     if (d->monitor.stream) {
         SDL_DestroyAudioStream(d->monitor.stream);
     }
@@ -302,6 +307,8 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
             SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(d->monitor.stream);
             SDL_ResumeAudioDevice(dev);
             s_active_sdl_channels = want_channels;
+            xemu_apucap_configure_device(48000, (uint32_t)want_channels,
+                                         use_6ch_output ? "wave_6ch" : "stereo");
             fprintf(stderr, "[APU MONITOR] Switched SDL3 audio stream to %d channels (%s)\n",
                     want_channels, use_6ch_output ? "5.1 Surround" : "Stereo / Headphones");
         }
@@ -328,14 +335,30 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     }
 
     if (d->monitor.stream) {
+        static bool s_apucap_dev_started;
+        bool cap_active = xemu_apucap_active();
+        if (cap_active && s_apucap_dev_started &&
+            SDL_GetAudioStreamQueued(d->monitor.stream) == 0) {
+            xemu_apucap_event("underrun", 256, -1);
+        }
         float vu = pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);
         SDL_SetAudioStreamGain(d->monitor.stream, vu);
         if (use_6ch_output) {
             SDL_PutAudioStreamData(d->monitor.stream, d->monitor.surround_buf,
                                    sizeof(d->monitor.surround_buf));
+            if (cap_active) {
+                xemu_apucap_push_device_s16(&d->monitor.surround_buf[0][0], 256);
+            }
         } else {
             SDL_PutAudioStreamData(d->monitor.stream, d->monitor.frame_buf,
                                    sizeof(d->monitor.frame_buf));
+            if (cap_active) {
+                xemu_apucap_push_device_s16(&d->monitor.frame_buf[0][0], 256);
+            }
+        }
+        if (cap_active) {
+            xemu_apucap_event("callback", 256, -1);
+            s_apucap_dev_started = true;
         }
     }
 
