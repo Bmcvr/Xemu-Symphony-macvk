@@ -372,5 +372,26 @@ static inline void hle_stereo_pure_downmix_subframe(const float in_6ch[32][6],
     }
 }
 
+static inline void hle_bs775_stereo_downmix_subframe(const float in_6ch[32][6],
+                                                    int16_t out_stereo[32][2])
+{
+    const float k = 0.70710678f; /* -3.01 dB (1 / sqrt(2)) per ITU-R BS.775-3 */
+
+    for (int i = 0; i < 32; i++) {
+        float fl = in_6ch[i][0];
+        float fr = in_6ch[i][1];
+        float fc = in_6ch[i][2];
+        /* LFE (in_6ch[i][3]) intentionally omitted per ITU-R BS.775-3 */
+        float rl = in_6ch[i][4];
+        float rr = in_6ch[i][5];
+
+        float l = hle_binaural_soft_limit_c1(fl + fc * k + rl * k);
+        float r = hle_binaural_soft_limit_c1(fr + fc * k + rr * k);
+
+        out_stereo[i][0] = hle_float_to_s16_clamp(l);
+        out_stereo[i][1] = hle_float_to_s16_clamp(r);
+    }
+}
+
 #endif /* HW_XBOX_MCPX_APU_DSP_HLE_BINAURAL_H */
 

@@ -187,17 +187,18 @@ static void throttle(MCPXAPUState *d)
         d->monitor.queued_bytes_high = 3 * d->monitor.queued_bytes_low;
     }
 
-    if (d->monitor.stream) {
-        queued_bytes = SDL_GetAudioStreamQueued(d->monitor.stream);
-        if (queued_bytes >= 0) {
-            throttle_record_queue(d, queued_bytes);
-        }
+    queued_bytes = mcpx_apu_monitor_queued_bytes(d);
+    if (queued_bytes >= 0) {
+        throttle_record_queue(d, queued_bytes);
         while (!d->pause_requested && queued_bytes >= d->monitor.queued_bytes_high) {
             qemu_cond_timedwait(&d->cond, &d->lock, EP_FRAME_US / 1000);
             if (d->pause_requested) {
                 break;
             }
-            queued_bytes = SDL_GetAudioStreamQueued(d->monitor.stream);
+            queued_bytes = mcpx_apu_monitor_queued_bytes(d);
+            if (queued_bytes < 0) {
+                break;
+            }
         }
     }
 

@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace {
@@ -53,6 +54,7 @@ apucap::capture_config g_cfg = [] {
     return cfg;
 }();
 bool g_atexit_registered = false;
+static uint32_t g_segment_index = 0u;
 
 class InFlightGuard {
 public:
@@ -87,15 +89,20 @@ void start_or_reconfigure_locked(bool format_changed) {
         if (!format_changed) {
             return;
         }
-        if (g_rec.source_frames() > 0u || g_rec.device_frames() > 0u) {
-            /* Preserve captured WAV headers cleanly if output geometry changes mid-run */
-            stop_session_locked();
-            return;
-        }
         stop_session_locked();
     }
 
-    g_cfg.directory = dir;
+    if (g_segment_index == 0u) {
+        g_cfg.directory = dir;
+    } else {
+        std::string seg_dir(dir);
+        while (seg_dir.size() > 1u &&
+               (seg_dir.back() == '/' || seg_dir.back() == '\\')) {
+            seg_dir.pop_back();
+        }
+        g_cfg.directory = seg_dir + "_seg" + std::to_string(g_segment_index + 1u);
+    }
+
     if (!g_atexit_registered) {
         std::atexit(xemu_apucap_shutdown);
         g_atexit_registered = true;
@@ -105,6 +112,7 @@ void start_or_reconfigure_locked(bool format_changed) {
     g_device_channels.store(g_cfg.device.channels, std::memory_order_release);
 
     if (g_rec.start(g_cfg)) {
+        g_segment_index++;
         g_active.store(true, std::memory_order_release);
     }
 }
@@ -149,27 +157,35 @@ void xemu_apucap_configure_source(uint32_t rate, uint32_t channels,
     start_or_reconfigure_locked(changed);
 }
 
-void xemu_apucap_configure_device(uint32_t rate, uint32_t channels,
-                                  const char *layout) {
+void xemu_apucap_configure_device_fmt(uint32_t rate, uint32_t channels,
+                                      uint32_t bits, const char *layout) {
     const char *dir = std::getenv("SYMPHONY_CAPTURE_DIR");
     if (!dir || dir[0] == '\0') {
         return;
     }
 
     std::lock_guard<std::mutex> lock(g_ctrl_mutex);
+    const apucap::sample_format target_fmt =
+        (bits == 32u) ? apucap::sample_format::float32
+                      : apucap::sample_format::pcm16;
     const std::string new_layout =
         (layout && layout[0] != '\0') ? layout : ((channels == 6u) ? "wave_6ch" : "stereo");
     const bool changed = (g_cfg.device.sample_rate != rate) ||
                          (g_cfg.device.channels != static_cast<uint16_t>(channels)) ||
-                         (g_cfg.device.format != apucap::sample_format::pcm16) ||
+                         (g_cfg.device.format != target_fmt) ||
                          (g_cfg.device_layout != new_layout);
 
     g_cfg.device.sample_rate = rate;
     g_cfg.device.channels = static_cast<uint16_t>(channels);
-    g_cfg.device.format = apucap::sample_format::pcm16;
+    g_cfg.device.format = target_fmt;
     g_cfg.device_layout = new_layout;
 
     start_or_reconfigure_locked(changed);
+}
+
+void xemu_apucap_configure_device(uint32_t rate, uint32_t channels,
+                                  const char *layout) {
+    xemu_apucap_configure_device_fmt(rate, channels, 16u, layout);
 }
 
 bool xemu_apucap_active(void) {

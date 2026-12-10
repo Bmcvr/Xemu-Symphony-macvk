@@ -25,6 +25,7 @@
 #include "hle_freeverb.h"
 #include "hle_binaural.h"
 #include "hw/xbox/mcpx/apu/apucap_c.h"
+#include "../spatial_win.h"
 
 #define EP_SUBFRAME_CYCLES 12800
 #define GP_MAX_SUBFRAME_CYCLES 100000
@@ -614,7 +615,10 @@ const MemoryRegionOps ep_ops = {
 void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
 {
     bool lle_dsp = g_config.audio.use_dsp;
-    bool is_headphones = (g_config.audio.endpoint_mode == 1);
+    int endpoint_mode = g_config.audio.endpoint_mode;
+    bool is_speakers = (endpoint_mode == 0);
+    bool is_headphones = (endpoint_mode == 1);
+    bool is_passthrough_51 = (endpoint_mode == 2);
     bool run_gp_handshake = (!lle_dsp && (s_gp_handshake_subframes > 0 || (d->ep_frame_div & 31) == 0));
 
     uint32_t orig_mixbuf[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME] = { 0 };
@@ -795,25 +799,30 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
 
     int off = (d->ep_frame_div % 8) * NUM_SAMPLES_PER_FRAME;
 
-    /* Step C — Route to Output Buffer (surround_buf vs. frame_buf) Based on (d->is_5_1_active, is_headphones) */
-    if (d->is_5_1_active && !is_headphones && !g_config.audio.dolby_surround_ltrt) {
-        /* Case 1: EEPROM = Surround + Speakers -> Discrete 6-channel LPCM */
+    bool spatial_live = xemu_spatial_is_active();
+
+    /* Step C — Route to Output Buffer (surround_buf / surround_f32 vs. frame_buf) Based on (d->is_5_1_active, endpoint_mode, spatial_live) */
+    if (d->is_5_1_active && !g_config.audio.dolby_surround_ltrt &&
+        (is_passthrough_51 || spatial_live)) {
+        /* Discrete 6-channel output (5.1 Passthrough or Windows Spatial Audio) */
         for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            d->monitor.surround_buf[off + i][0] = float_to_s16(clampf(ch6[i][0], -1.0f, 1.0f));
-            d->monitor.surround_buf[off + i][1] = float_to_s16(clampf(ch6[i][1], -1.0f, 1.0f));
-            d->monitor.surround_buf[off + i][2] = float_to_s16(clampf(ch6[i][2], -1.0f, 1.0f));
-            d->monitor.surround_buf[off + i][3] = float_to_s16(clampf(ch6[i][3], -1.0f, 1.0f));
-            d->monitor.surround_buf[off + i][4] = float_to_s16(clampf(ch6[i][4], -1.0f, 1.0f));
-            d->monitor.surround_buf[off + i][5] = float_to_s16(clampf(ch6[i][5], -1.0f, 1.0f));
+            for (int c = 0; c < 6; c++) {
+                float s = clampf(ch6[i][c], -1.0f, 1.0f);
+                d->monitor.surround_f32[off + i][c] = s;
+                d->monitor.surround_buf[off + i][c] = float_to_s16(s);
+            }
         }
-    } else if (d->is_5_1_active && is_headphones) {
-        /* Case 2: EEPROM = Surround + Headphones -> Binaural HRTF 3D Downmix */
-        hle_binaural_downmix_subframe(&s_binaural, ch6, &d->monitor.frame_buf[off]);
-    } else if (d->is_5_1_active && !is_headphones && g_config.audio.dolby_surround_ltrt) {
-        /* Case 3: EEPROM = Surround + Speakers + Dolby Surround Lt/Rt Matrix */
+    } else if (d->is_5_1_active && g_config.audio.dolby_surround_ltrt) {
+        /* Dolby Pro Logic II Lt/Rt (standalone override) */
         hle_prologic_ltrt_downmix_subframe(&s_binaural, ch6, &d->monitor.frame_buf[off]);
+    } else if (d->is_5_1_active && is_headphones) {
+        /* Headphones + 5.1 EEPROM -> Binaural HRTF */
+        hle_binaural_downmix_subframe(&s_binaural, ch6, &d->monitor.frame_buf[off]);
+    } else if (d->is_5_1_active && is_speakers) {
+        /* Speakers + 5.1 EEPROM -> ITU-R BS.775 Stereo Fold-Down */
+        hle_bs775_stereo_downmix_subframe(ch6, &d->monitor.frame_buf[off]);
     } else {
-        /* Case 4: EEPROM = Stereo (Speakers or Headphones) */
+        /* Stereo EEPROM (!d->is_5_1_active) */
         if (lle_dsp) {
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                 float l = ch6[i][0] + 0.7071f * ch6[i][2] + 0.7071f * ch6[i][4];

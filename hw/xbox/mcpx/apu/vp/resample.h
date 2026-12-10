@@ -1,4 +1,13 @@
-/* SPDX-License-Identifier: LGPL-2.0-or-later */
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ *
+ * Xemu Symphony — MCPX Voice Processor 8-Point Lagrange Resampler
+ *
+ * Copyright (c) 2026 Will Bonnett
+ *
+ * Hardware-matching 8-point Lagrange resampling inspired by Emusyne (@raddad772);
+ * mono voice resampling & reset optimizations contributed by @Mainkill1.
+ */
 
 #ifndef HW_XBOX_MCPX_APU_VP_RESAMPLE_H
 #define HW_XBOX_MCPX_APU_VP_RESAMPLE_H

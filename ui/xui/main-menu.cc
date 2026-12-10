@@ -43,6 +43,8 @@
 
 #include "../thirdparty/fatx/fatx.h"
 #include "hw/xbox/mcpx/apu/apu.h"
+#include "hw/xbox/mcpx/apu/spatial_win.h"
+#include <algorithm>
 
 #define DEFAULT_XMU_SIZE 8388608
 
@@ -905,10 +907,11 @@ void MainMenuAudioView::Draw()
     static bool s_show_eeprom_restart_popup = false;
     static const char *s_eeprom_popup_msg = nullptr;
 
-    int endpoint = g_config.audio.endpoint_mode;
+    int endpoint = std::clamp(g_config.audio.endpoint_mode, 0, 2);
     if (ChevronCombo("Listening Device", &endpoint,
-                     "Speakers (AVR / 5.1 DAC / VSS)\0"
-                     "Headphones (Stereo Only)\0",
+                     "Speakers\0"
+                     "Headphones\0"
+                     "5.1 Passthrough\0",
                      "Select your audio endpoint")) {
         g_config.audio.endpoint_mode = endpoint;
     }
@@ -929,6 +932,25 @@ void MainMenuAudioView::Draw()
             s_show_eeprom_restart_popup = true;
         }
     }
+
+#ifdef _WIN32
+    Toggle("Windows Spatial Audio (Dolby Atmos / DTS:X)",
+           &g_config.audio.windows_spatial_audio,
+           "Route the discrete 5.1 static bed directly to Windows Spatial Sound");
+    if (g_config.audio.windows_spatial_audio) {
+        bool eeprom_surround = (s_eeprom_mode == XEMU_EEPROM_AUDIO_DOLBY_SURROUND ||
+                                s_eeprom_mode == XEMU_EEPROM_AUDIO_DOLBY_DIGITAL_51);
+        if (!eeprom_surround || g_config.audio.dolby_surround_ltrt) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.70f, 1.0f));
+            ImGui::TextWrapped("  Requires Surround (5.1) EEPROM mode (and Pro Logic II disabled).");
+            ImGui::PopStyleColor();
+        } else if (xemu_spatial_status() == XEMU_SPATIAL_UNAVAILABLE) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.25f, 1.0f));
+            ImGui::TextWrapped("  Windows Spatial Sound is disabled or unavailable on the default output - falling back to SDL3.");
+            ImGui::PopStyleColor();
+        }
+    }
+#endif
 
     if (ImGui::CollapsingHeader("Advanced Settings")) {
         if (Toggle("Dolby Pro Logic II (Lt/Rt)", &g_config.audio.dolby_surround_ltrt,
@@ -956,6 +978,8 @@ void MainMenuAudioView::Draw()
                    "Requires external dolby_ep.bin firmware file")) {
             if (g_config.audio.dolby_digital_ac3) {
                 g_config.audio.dolby_surround_ltrt = false;
+                g_config.audio.windows_spatial_audio = false;
+                g_config.audio.endpoint_mode = 2; /* 5.1 Passthrough */
                 xemu_eeprom_set_audio_mode(XEMU_EEPROM_AUDIO_DOLBY_DIGITAL_51);
                 s_eeprom_mode = XEMU_EEPROM_AUDIO_DOLBY_DIGITAL_51;
                 s_eeprom_popup_msg =
@@ -978,7 +1002,10 @@ void MainMenuAudioView::Draw()
     // 4. Active Soundstage & Signal Profile
     SectionTitle("Active Soundstage & Signal Profile");
 
-    bool is_headphones = (g_config.audio.endpoint_mode == 1);
+    int endpoint_mode = std::clamp(g_config.audio.endpoint_mode, 0, 2);
+    bool is_speakers = (endpoint_mode == 0);
+    bool is_headphones = (endpoint_mode == 1);
+    bool is_passthrough_51 = (endpoint_mode == 2);
     bool is_surround = (s_eeprom_mode == XEMU_EEPROM_AUDIO_DOLBY_SURROUND ||
                         s_eeprom_mode == XEMU_EEPROM_AUDIO_DOLBY_DIGITAL_51);
 
@@ -986,21 +1013,31 @@ void MainMenuAudioView::Draw()
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.10f, 0.12f, 0.85f));
     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.20f, 0.35f, 0.45f, 0.60f));
 
-    if (ImGui::BeginChild("SoundstageCard", ImVec2(0, 160.0f * g_viewport_mgr.m_scale), true)) {
+    if (ImGui::BeginChild("SoundstageCard", ImVec2(0, 200.0f * g_viewport_mgr.m_scale), true)) {
         ImGui::Dummy(ImVec2(0, 4));
 
-        if (is_surround && is_headphones) {
-            // Profile: Surround + Headphones -> Binaural HRTF
-            ImGui::TextColored(ImVec4(0.9f, 0.4f, 1.0f, 1.0f), " BINAURAL HRTF VIRTUAL SURROUND (5.1 -> 2.0 HEADPHONES)");
+        if (is_surround && !g_config.audio.dolby_surround_ltrt &&
+            g_config.audio.windows_spatial_audio && xemu_spatial_is_active()) {
+            // Profile: Windows Spatial Audio -> 6ch Static Bed
+            ImGui::TextColored(ImVec4(0.25f, 0.90f, 1.0f, 1.0f),
+                " WINDOWS SPATIAL AUDIO (6CH STATIC BED -> ATMOS / DTS:X)");
             ImGui::Separator();
             ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
-                "  Virtual 5.1 Array: [FL -30°] [FC 0°] [FR +30°] + [RL -110°] [RR +110°] + [LFE]");
+                "  Static 5.1 Bed: [FL][FR][FC][LFE][RL][RR] -> ISpatialAudioObjectRenderStream");
             ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f),
-                "  ===> [Woodworth ITD + 6.5 kHz Pinna Convolver] ===> [2.0 Headphones]");
+                "  Host Spatializer Active (%u Hz) - Managed by Windows Sound Settings",
+                (unsigned int)xemu_spatial_sample_rate());
             ImGui::Dummy(ImVec2(0, 4));
-            ImGui::TextWrapped("Spatializes all 6 discrete Xbox surround channels into a 3D binaural headphone mix in real time. No 5.1 endpoint required.");
+            ImGui::TextWrapped(
+                "Routes all 6 discrete Xbox surround channels directly into the Windows Spatial Audio engine "
+                "without intermediate downmixing. Windows automatically renders the bed for Dolby Atmos, DTS:X "
+                "or Windows Sonic for Headphones. Endpoints can be configured in the Dolby Access or DTS Sound Unbound "
+                "apps from the Microsoft Store. The headphones endpoint works with any regular pair of headphones, "
+                "however, home theater endpoints require a decoder like an AV receiver, soundbar, or compatible TV. " 
+                "If Spatial Audio is disabled or unavailable, Symphony will automatically fall back to the SDL3 audio "
+                "backend using your selected Listening Device mode.");
 
-        } else if (is_surround && !is_headphones && g_config.audio.dolby_surround_ltrt) {
+        } else if (is_surround && g_config.audio.dolby_surround_ltrt) {
             // Profile: Surround + Speakers + Dolby Surround Lt/Rt
             ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.2f, 1.0f), " DOLBY PRO LOGIC II Lt/Rt MATRIXED STEREO");
             ImGui::Separator();
@@ -1011,8 +1048,36 @@ void MainMenuAudioView::Draw()
             ImGui::Dummy(ImVec2(0, 4));
             ImGui::TextWrapped("Not recommended; only for historical preservation. Matrix-encodes discrete 5.1 channels through the use of phase shifting and filtering to compress surround information into a standard 2-channel analog Lt/Rt stereo stream decodable by vintage Dolby Pro Logic II receivers back into a simulated 5.1 channel layout. While it does successfully upmix stereo signals into five full-frequency channels it cannot achieve the true channel separation of a discrete digital stream, making it difficult to isolate sound from the rear speakers. On the Xbox this was the mode games would fallback to if they couldn't play a digital stream with surround sound enabled in the EEPROM.");
 
-        } else if (is_surround && !is_headphones && !g_config.audio.dolby_surround_ltrt) {
-            // Profile: Surround + Speakers + Discrete 5.1
+        } else if (is_surround && is_headphones) {
+            // Profile: Surround + Headphones -> Binaural HRTF
+            ImGui::TextColored(ImVec4(0.9f, 0.4f, 1.0f, 1.0f), " BINAURAL HRTF VIRTUAL SURROUND (5.1 -> 2.0 HEADPHONES)");
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
+                "  Virtual 5.1 Array: [FL -30°] [FC 0°] [FR +30°] + [RL -110°] [RR +110°] + [LFE]");
+            ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f),
+                "  ===> [Woodworth ITD + 3.2 kHz Pinna Notch + 4.8 kHz Shelf + 90 Hz LFE]");
+            ImGui::Dummy(ImVec2(0, 4));
+            ImGui::TextWrapped("Spatializes all 6 discrete Xbox surround channels into a 3D binaural headphone mix in real time. No 5.1 endpoint required.");
+
+        } else if (is_surround && is_speakers) {
+            // Profile: Surround + Speakers -> ITU-R BS.775 Fold-Down
+            ImGui::TextColored(ImVec4(0.25f, 0.88f, 0.70f, 1.0f),
+                " SYMPHONY STEREO FOLD-DOWN (ITU-R BS.775 5.1 -> 2.0)");
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
+                "  5.1 Mix -> [FL+0.707*FC+0.707*RL | FR+0.707*FC+0.707*RR] -> C1 Soft Limiter");
+            ImGui::TextColored(ImVec4(0.4f, 0.85f, 0.9f, 1.0f),
+                "  Preserves HRTF Spatial Detail Without Off-Axis Distortion from Sensaura XTC");
+            ImGui::Dummy(ImVec2(0, 4));
+            ImGui::TextWrapped(
+                "Folds all 5 full-range discrete Xbox surround channels into clean 2.0 stereo using the ITU-R BS.775 standard, "
+                "which omits the LFE channel. Summing five channels into two increases peak signal levels, so Symphony employs a soft-knee limiter "
+                "to apply gradual gain reduction to increase headroom against digital clipping. This allows for a noticeably gentler sound and greater "
+                "perceived dynamic range as the soft-knee curve preserves transient detail better than aggressive brick-wall limiting. Recommended for laptops, "
+                "downward-firing thin TVs, 2.0 soundbars, and omnidirectional speakers where Sensaura XTC crosstalk cancellation causes phase distortion.");
+
+        } else if (is_surround && is_passthrough_51) {
+            // Profile: Surround + Passthrough 5.1
             if (g_config.audio.dolby_digital_ac3) {
                 ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), " AUTHENTIC DOLBY DIGITAL 5.1 AC-3 Encoding (firmware required)");
                 ImGui::Separator();
@@ -1030,7 +1095,7 @@ void MainMenuAudioView::Draw()
                 ImGui::TextColored(ImVec4(0.3f, 0.8f, 1.0f, 1.0f),
                     " Governed by the Open Source Symphony Encode Processor (EP) Micro-Kernel");
                 ImGui::Dummy(ImVec2(0, 4));
-                ImGui::TextWrapped("This is the highest fidelity setting. Must have a 5.1 endpoint. Outputs 6 discrete uncompressed LPCM channels directly to your 5.1 AVR (via HDMI) or multi-channel sound card/virtual surround sound software using the built-in open-source Symphony EP micro-kernel. The original Xbox makes use of Sensaura's MultiDrive 5.1 technology to render 3D positional audio by integrating a front and rear hemisphere via multi-speaker arrays to convey an enhanced HRTF effect compared to traditional 2-channel HRTF.");
+                ImGui::TextWrapped("You must have a 5.1 endpoint as the active listening device. Outputs 6 discrete uncompressed LPCM channels directly to your 5.1 AVR (via HDMI) or multi-channel sound card/virtual surround sound software using the built-in open-source Symphony EP micro-kernel. The original Xbox makes use of Sensaura's MultiDrive 5.1 technology to render 3D positional audio by integrating a front and rear hemisphere via multi-speaker arrays to convey an enhanced HRTF effect compared to traditional 2-channel HRTF.");
             }
 
         } else if (!is_surround && is_headphones) {
@@ -1044,7 +1109,22 @@ void MainMenuAudioView::Draw()
             ImGui::TextColored(ImVec4(0.9f, 0.8f, 0.3f, 1.0f),
                 " Sensaura XTC Bypassed for Zero Front-Speaker Crosstalk Cancellation");
             ImGui::Dummy(ImVec2(0, 4));
-            ImGui::TextWrapped("Delivers a stereo mix without front-speaker crosstalk cancellation (XTC). Ideal for games with dedicated headphone mixes (e.g. Doom 3). Otherwise not recommended for the majority of titles as the original Xbox never natively supported headphones without routing audio through another endpoint, such as a TV's audio output jack or by using RCA adapters.");
+            ImGui::TextWrapped("Delivers a stereo mix without front-speaker crosstalk cancellation (XTC). Ideal for games with dedicated headphone mixes (e.g. Doom 3). Otherwise not recommended for the majority of titles as the original Xbox never natively supported headphones without routing audio through another endpoint, such as a TV's audio output jack or by using RCA adapters. Can also be used with stereo speakers, though the ITU-R BS.775's multichannel stereophonic sound system enhances perceived sound image stability and spatial reality over the standard stereo mix.");
+
+        } else if (!is_surround && is_passthrough_51) {
+            // Profile: 5.1 Passthrough + Stereo EEPROM
+            ImGui::TextColored(ImVec4(0.25f, 0.88f, 0.70f, 1.0f),
+                " 5.1 PASSTHROUGH (STEREO EEPROM FALLBACK)");
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1.0f),
+                "  [Voice Processor (VP)] -> [%s] -> [2.0 Stereo Speakers]",
+                g_config.audio.use_dsp ? "LLE DSP" :
+                (g_config.audio.freeverb_auto ? "HLE Freeverb (Auto)" : "HLE Freeverb (Manual)"));
+            ImGui::TextColored(ImVec4(0.9f, 0.8f, 0.3f, 1.0f),
+                "  Tip: Switch Xbox Audio Mode (EEPROM) to Surround (5.1)");
+            ImGui::Dummy(ImVec2(0, 4));
+            ImGui::TextWrapped(
+                "Switch Xbox Audio Mode (EEPROM) to Surround (5.1) and restart to enable discrete 6-channel LPCM passthrough. Currently outputting 2.0 stereo.");
 
         } else {
             // Profile: Stereo + Speakers

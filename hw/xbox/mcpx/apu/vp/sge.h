@@ -1,4 +1,12 @@
-/* SPDX-License-Identifier: LGPL-2.0-or-later */
+/*
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ *
+ * Xemu Symphony — MCPX Voice Processor SGE Descriptor RAM Mapping Cache
+ *
+ * Copyright (c) 2026 Will Bonnett
+ *
+ * Lockless SGE descriptor cache optimizations contributed by @Mainkill1.
+ */
 
 #ifndef HW_XBOX_MCPX_APU_VP_SGE_H
 #define HW_XBOX_MCPX_APU_VP_SGE_H

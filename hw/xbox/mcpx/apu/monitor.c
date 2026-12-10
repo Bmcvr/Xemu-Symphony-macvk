@@ -20,10 +20,14 @@
 
 #include "apu_int.h"
 #include "apucap_c.h"
+#include "spatial_win.h"
 #include "hw/xbox/mcpx/aci.h"
 #include "ui/xemu-settings.h"
 
 static int s_active_sdl_channels = 0;
+static bool s_sdl_audio_initialized = false;
+static bool s_prev_want_spatial = false;
+static int s_spatial_retry_cooldown = 0;
 
 /*
  * Recalculate 32-bit one's-complement checksum over Xbox EEPROM data blocks.
@@ -165,6 +169,151 @@ static inline int16_t clamp16(int32_t val)
     return (int16_t)val;
 }
 
+int mcpx_apu_monitor_queued_bytes(MCPXAPUState *d)
+{
+    if (xemu_spatial_is_active()) {
+        return xemu_spatial_queued_bytes_s16_equiv();
+    }
+    if (d->monitor.stream) {
+        return SDL_GetAudioStreamQueued(d->monitor.stream);
+    }
+    return -1;
+}
+
+static void mcpx_apu_monitor_ensure_sdl_stream(MCPXAPUState *d,
+                                               int want_channels,
+                                               bool is_init,
+                                               Error **errp)
+{
+    if (!s_sdl_audio_initialized) {
+        if (!SDL_Init(SDL_INIT_AUDIO)) {
+            if (is_init && errp) {
+                error_setg(errp, "SDL_Init failed: %s", SDL_GetError());
+            } else {
+                fprintf(stderr, "[APU MONITOR] SDL_Init failed: %s\n",
+                        SDL_GetError());
+            }
+            return;
+        }
+        s_sdl_audio_initialized = true;
+    }
+
+    if (d->monitor.stream && want_channels == s_active_sdl_channels) {
+        return;
+    }
+
+    if (d->monitor.stream) {
+        SDL_DestroyAudioStream(d->monitor.stream);
+        d->monitor.stream = NULL;
+        s_active_sdl_channels = 0;
+    }
+
+    SDL_AudioSpec spec = {
+        .freq = 48000,
+        .format = SDL_AUDIO_S16LE,
+        .channels = want_channels,
+    };
+
+    d->monitor.stream = SDL_OpenAudioDeviceStream(
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (d->monitor.stream == NULL) {
+        if (is_init && errp) {
+            error_setg(errp, "SDL_OpenAudioDeviceStream failed: %s",
+                       SDL_GetError());
+        } else {
+            fprintf(stderr, "[APU MONITOR] SDL_OpenAudioDeviceStream failed: %s\n",
+                    SDL_GetError());
+        }
+        return;
+    }
+
+    SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(d->monitor.stream);
+
+    SDL_AudioSpec dev_spec;
+    int dev_buf_frames = 0;
+    int dev_drain_bytes = 0;
+    if (SDL_GetAudioDeviceFormat(dev, &dev_spec, &dev_buf_frames) &&
+        dev_spec.freq > 0) {
+        dev_drain_bytes = dev_buf_frames * spec.channels *
+                          SDL_AUDIO_BYTESIZE(spec.format) *
+                          spec.freq / dev_spec.freq;
+    }
+    int frame_bytes = (want_channels == 6) ? (int)sizeof(d->monitor.surround_buf)
+                                           : (int)sizeof(d->monitor.frame_buf);
+    int drain = MAX(dev_drain_bytes, frame_bytes);
+    d->monitor.queued_bytes_low = drain;
+    d->monitor.queued_bytes_high = 3 * drain;
+    s_active_sdl_channels = want_channels;
+
+    SDL_ResumeAudioDevice(dev);
+
+    xemu_apucap_configure_device_fmt(48000, (uint32_t)want_channels, 16,
+                                     want_channels == 6 ? "wave_6ch" : "stereo");
+    if (!is_init) {
+        fprintf(stderr, "[APU MONITOR] Switched SDL3 audio stream to %d channels (%s)\n",
+                want_channels, want_channels == 6 ? "5.1 Surround" : "Stereo / Headphones");
+    }
+}
+
+static void mcpx_apu_monitor_sync_backend(MCPXAPUState *d,
+                                          bool is_init,
+                                          Error **errp)
+{
+    bool want_spatial = d->is_5_1_active &&
+                        g_config.audio.windows_spatial_audio &&
+                        !g_config.audio.dolby_surround_ltrt;
+
+    if (!want_spatial || !s_prev_want_spatial) {
+        s_spatial_retry_cooldown = 0;
+    }
+    s_prev_want_spatial = want_spatial;
+
+    if (xemu_spatial_is_active()) {
+        if (!want_spatial) {
+            xemu_spatial_close();
+            s_spatial_retry_cooldown = 0;
+        } else if (xemu_spatial_is_invalidated()) {
+            xemu_spatial_close();
+            s_spatial_retry_cooldown = 375;
+            fprintf(stderr, "[APU MONITOR] Windows Spatial Audio endpoint invalidated; retrying shortly\n");
+        } else {
+            return;
+        }
+    }
+
+    if (want_spatial) {
+        if (s_spatial_retry_cooldown > 0) {
+            s_spatial_retry_cooldown--;
+        } else if (s_spatial_retry_cooldown == 0) {
+            if (xemu_spatial_open(48000)) {
+                if (d->monitor.stream) {
+                    SDL_DestroyAudioStream(d->monitor.stream);
+                    d->monitor.stream = NULL;
+                    s_active_sdl_channels = 0;
+                }
+                int period_frames = (int)xemu_spatial_period_frames();
+                int period_bytes = MAX(period_frames, 256) * 6 * (int)sizeof(int16_t);
+                d->monitor.queued_bytes_low = period_bytes;
+                d->monitor.queued_bytes_high = 3 * period_bytes;
+                xemu_apucap_configure_device_fmt(xemu_spatial_sample_rate(), 6, 32, "wave_6ch");
+                fprintf(stderr, "[APU MONITOR] Audio backend: Windows Spatial Audio (6ch static bed @ %u Hz)\n",
+                        xemu_spatial_sample_rate());
+                return;
+            }
+            s_spatial_retry_cooldown = -1;
+            fprintf(stderr, "[APU MONITOR] Windows Spatial Audio unavailable; using SDL3 fallback\n");
+        }
+    } else if (xemu_spatial_status() != XEMU_SPATIAL_OFF) {
+        xemu_spatial_close();
+    }
+
+    bool use_6ch_output = d->is_5_1_active &&
+                          (g_config.audio.endpoint_mode == 2) &&
+                          !g_config.audio.dolby_surround_ltrt;
+    int want_channels = use_6ch_output ? 6 : 2;
+    mcpx_apu_monitor_ensure_sdl_stream(d, want_channels, is_init, errp);
+}
+
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
 {
     bool eeprom_wants_surround = false;
@@ -220,9 +369,8 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     bool fw_present = (reset_vec != 0 && reset_vec != 0x00CACACA);
     d->is_5_1_active = (surround_requested && fw_present);
 
-    bool use_6ch_output = d->is_5_1_active && (g_config.audio.endpoint_mode == 0) && !g_config.audio.dolby_surround_ltrt;
+    bool use_6ch_output = d->is_5_1_active && (g_config.audio.endpoint_mode == 2) && !g_config.audio.dolby_surround_ltrt;
     int want_channels = use_6ch_output ? 6 : 2;
-    s_active_sdl_channels = want_channels;
 
     fprintf(stderr, "[APU MONITOR] Audio mode: %s (%d channels)%s%s\n",
             d->is_5_1_active ? "5.1 Surround" : "Stereo",
@@ -230,55 +378,29 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
             (!fw_present && surround_requested) ? " [Fallback: EP firmware missing]" : "",
             g_config.audio.dolby_surround_ltrt ? " [Dolby Surround Lt/Rt Active]" : "");
 
-    SDL_AudioSpec spec = {
-        .freq = 48000,
-        .format = SDL_AUDIO_S16LE,
-        .channels = want_channels,
-    };
-
     d->monitor.stream = NULL;
+    s_active_sdl_channels = 0;
 
-    if (!SDL_Init(SDL_INIT_AUDIO)) {
-        error_setg(errp, "SDL_Init failed: %s", SDL_GetError());
-        return;
+    if (!s_sdl_audio_initialized) {
+        if (!SDL_Init(SDL_INIT_AUDIO)) {
+            error_setg(errp, "SDL_Init failed: %s", SDL_GetError());
+            return;
+        }
+        s_sdl_audio_initialized = true;
     }
 
-    d->monitor.stream = SDL_OpenAudioDeviceStream(
-        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (d->monitor.stream == NULL) {
-        error_setg(errp, "SDL_OpenAudioDeviceStream failed: %s",
-                   SDL_GetError());
-        return;
-    }
-
-    SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(d->monitor.stream);
-
-    SDL_AudioSpec dev_spec;
-    int dev_buf_frames = 0;
-    int dev_drain_bytes = 0;
-    if (SDL_GetAudioDeviceFormat(dev, &dev_spec, &dev_buf_frames)) {
-        dev_drain_bytes = dev_buf_frames * spec.channels *
-                          SDL_AUDIO_BYTESIZE(spec.format) *
-                          spec.freq / dev_spec.freq;
-    }
-    int frame_bytes = (want_channels == 6) ? sizeof(d->monitor.surround_buf)
-                                           : sizeof(d->monitor.frame_buf);
-    int drain = MAX(dev_drain_bytes, frame_bytes);
-    d->monitor.queued_bytes_low = drain;
-    d->monitor.queued_bytes_high = 3 * drain;
-
-    SDL_ResumeAudioDevice(dev);
-
-    xemu_apucap_configure_device(48000, (uint32_t)want_channels,
-                                 use_6ch_output ? "wave_6ch" : "stereo");
+    mcpx_apu_monitor_sync_backend(d, true, errp);
 }
 
 void mcpx_apu_monitor_finalize(MCPXAPUState *d)
 {
     xemu_apucap_shutdown();
+    xemu_spatial_close();
     if (d->monitor.stream) {
         SDL_DestroyAudioStream(d->monitor.stream);
+        d->monitor.stream = NULL;
     }
+    s_active_sdl_channels = 0;
 }
 
 void mcpx_apu_monitor_frame(MCPXAPUState *d)
@@ -287,37 +409,25 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         return;
     }
 
-    bool use_6ch_output = d->is_5_1_active && (g_config.audio.endpoint_mode == 0) && !g_config.audio.dolby_surround_ltrt;
-    int want_channels = use_6ch_output ? 6 : 2;
+    mcpx_apu_monitor_sync_backend(d, false, NULL);
 
-    if (d->monitor.stream && want_channels != s_active_sdl_channels) {
-        SDL_DestroyAudioStream(d->monitor.stream);
-        d->monitor.stream = NULL;
-
-        SDL_AudioSpec spec = {
-            .freq = 48000,
-            .format = SDL_AUDIO_S16LE,
-            .channels = want_channels,
-        };
-
-        d->monitor.stream = SDL_OpenAudioDeviceStream(
-            SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-
-        if (d->monitor.stream != NULL) {
-            SDL_AudioDeviceID dev = SDL_GetAudioStreamDevice(d->monitor.stream);
-            SDL_ResumeAudioDevice(dev);
-            s_active_sdl_channels = want_channels;
-            xemu_apucap_configure_device(48000, (uint32_t)want_channels,
-                                         use_6ch_output ? "wave_6ch" : "stereo");
-            fprintf(stderr, "[APU MONITOR] Switched SDL3 audio stream to %d channels (%s)\n",
-                    want_channels, use_6ch_output ? "5.1 Surround" : "Stereo / Headphones");
-        }
-    }
+    bool spatial_active = xemu_spatial_is_active();
+    bool use_6ch_output = spatial_active ||
+                          (d->is_5_1_active &&
+                           (g_config.audio.endpoint_mode == 2) &&
+                           !g_config.audio.dolby_surround_ltrt);
 
     int16_t aci_pcm[256 * 2];
     size_t aci_samples = mcpx_aci_read_pcm(aci_pcm, 256);
     if (aci_samples > 0) {
-        if (use_6ch_output) {
+        if (spatial_active) {
+            for (size_t i = 0; i < aci_samples; i++) {
+                float fl = d->monitor.surround_f32[i][0] + (float)aci_pcm[i * 2] / 32768.0f;
+                float fr = d->monitor.surround_f32[i][1] + (float)aci_pcm[i * 2 + 1] / 32768.0f;
+                d->monitor.surround_f32[i][0] = fmaxf(-1.0f, fminf(1.0f, fl));
+                d->monitor.surround_f32[i][1] = fmaxf(-1.0f, fminf(1.0f, fr));
+            }
+        } else if (use_6ch_output) {
             for (size_t i = 0; i < aci_samples; i++) {
                 int32_t fl = d->monitor.surround_buf[i][0] + aci_pcm[i * 2];
                 int32_t fr = d->monitor.surround_buf[i][1] + aci_pcm[i * 2 + 1];
@@ -334,14 +444,17 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
         }
     }
 
-    if (d->monitor.stream) {
+    float vu = (float)pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);
+
+    if (spatial_active) {
+        xemu_spatial_push_6ch_f32(&d->monitor.surround_f32[0][0], 256, vu);
+    } else if (d->monitor.stream) {
         static bool s_apucap_dev_started;
         bool cap_active = xemu_apucap_active();
         if (cap_active && s_apucap_dev_started &&
             SDL_GetAudioStreamQueued(d->monitor.stream) == 0) {
             xemu_apucap_event("underrun", 256, -1);
         }
-        float vu = pow(fmax(0.0, fmin(g_config.audio.volume_limit, 1.0)), M_E);
         SDL_SetAudioStreamGain(d->monitor.stream, vu);
         if (use_6ch_output) {
             SDL_PutAudioStreamData(d->monitor.stream, d->monitor.surround_buf,
@@ -364,4 +477,5 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
 
     memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
     memset(d->monitor.surround_buf, 0, sizeof(d->monitor.surround_buf));
+    memset(d->monitor.surround_f32, 0, sizeof(d->monitor.surround_f32));
 }

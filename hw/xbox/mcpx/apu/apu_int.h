@@ -121,6 +121,7 @@ typedef struct MCPXAPUState {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2]; // 1 EP frame (0x400 bytes)
         int16_t surround_buf[256][6]; // 1 EP 5.1 frame (0xC00 bytes)
+        float surround_f32[256][6];
         SDL_AudioStream *stream;
         int queued_bytes_low, queued_bytes_high;
     } monitor;
@@ -137,5 +138,6 @@ void mcpx_debug_end_frame(void);
 void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp);
 void mcpx_apu_monitor_finalize(MCPXAPUState *d);
 void mcpx_apu_monitor_frame(MCPXAPUState *d);
+int mcpx_apu_monitor_queued_bytes(MCPXAPUState *d);
 
 #endif

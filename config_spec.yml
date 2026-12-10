@@ -322,6 +322,9 @@ audio:
   endpoint_mode:
     type: integer
     default: 0
+  windows_spatial_audio:
+    type: bool
+    default: false
   dolby_surround_ltrt:
     type: bool
     default: false

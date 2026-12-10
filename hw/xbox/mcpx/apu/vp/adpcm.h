@@ -26,6 +26,10 @@
  * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
  * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ * MCPXADPCMBlockCache decoded block cache additions contributed by @Mainkill1
+ * and integrated into Xemu Symphony by Will Bonnett in 2026
+ * (BSD-3-Clause, compatible with LGPL-2.0-or-later).
  */
 
 #ifndef ADPCM_DECODE_H

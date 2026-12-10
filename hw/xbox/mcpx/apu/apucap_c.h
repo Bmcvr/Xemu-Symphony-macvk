@@ -35,6 +35,8 @@ void xemu_apucap_configure_source(uint32_t rate, uint32_t channels,
                                   const char *layout);
 void xemu_apucap_configure_device(uint32_t rate, uint32_t channels,
                                   const char *layout);
+void xemu_apucap_configure_device_fmt(uint32_t rate, uint32_t channels,
+                                      uint32_t bits, const char *layout);
 bool xemu_apucap_active(void);
 void xemu_apucap_push_source_f32(const float *interleaved, uint32_t frames);
 void xemu_apucap_push_device_f32(const float *interleaved, uint32_t frames);
