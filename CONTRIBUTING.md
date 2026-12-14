@@ -61,7 +61,7 @@ AI-assisted tooling is permitted when paired with strict human engineering disci
 
 1.  **Total Technical Ownership:** You are responsible for every line submitted and must be able to explain and defend it against hardware documentation or telemetry. Unreviewed autonomous "vibecoded" diffs, hallucinated register shims, or unverified test harnesses will be closed.
     
-2.  **Transparency:** State the models and workflow used in the PR description (see [`AI_DISCLOSURE_LOG.md`](https://www.google.com/search?q=AI_DISCLOSURE_LOG.md) for how this repository documents AI assistance).
+2.  **Transparency:** State the models and workflow used in the PR description (see [`AI_DISCLOSURE_LOG.md`](/AI_DISCLOSURE_LOG.md) for how this repository documents AI assistance).
     
 
 ## Governance

@@ -12,12 +12,12 @@ Only run software dumps and firmware from trusted sources. Do not deploy Xemu Sy
 
 ## Supported Versions & Maintenance Status
 
-Xemu Symphony (`release3`) is feature-complete and operates in **automated maintenance mode**. Rolling Canary builds (`canary-rolling`) automatically track and merge non-conflicting updates from upstream `xemu-project/xemu` via GitHub Actions CI.
+Xemu Symphony (`release5`) is feature-complete and operates in **automated maintenance mode**. Rolling Canary builds (`canary-rolling`) automatically track and merge non-conflicting updates from upstream `xemu-project/xemu` via GitHub Actions CI.
 
 | Branch / Release | Status | Security Fixes |
 | :--- | :--- | :--- |
 | `master` / `canary-rolling` | Automated maintenance | Tracked automatically from upstream Xemu; MCPX/ACI fixes as needed |
-| `release3` | Latest stable release | Supported for MCPX APU & AC'97 regressions |
+| `release5` | Latest stable release | Supported for MCPX APU & AC'97 regressions |
 | `release1`, `release2`, Alphas, Betas | End of life | Unsupported |
 
 ---
